@@ -50,7 +50,10 @@ class RedditSession(RedditAuthenticatedReadMixin):
         self.otp = otp
         self.totp_secret = totp_secret
         self._used_one_time_otp = False
-        self.user_agent = user_agent or "script:reddit-api:v2.0 (by /u/auto-api)"
+        self.user_agent = user_agent or (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+        )
         self.http = RateLimitedSession(min_delay=min_delay, browser_mode=True)
         self.oauth_http = RateLimitedSession(
             min_delay=min_delay,
@@ -70,6 +73,12 @@ class RedditSession(RedditAuthenticatedReadMixin):
         return {
             "Authorization": f"Bearer {token_v2}",
             "User-Agent": self.user_agent,
+            "Accept": "application/json",
+            "Origin": "https://www.reddit.com",
+            "Referer": "https://www.reddit.com/",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-site",
         }
 
     @classmethod
@@ -256,6 +265,7 @@ class RedditSession(RedditAuthenticatedReadMixin):
 
     def me(self) -> dict[str, Any]:
         oauth_headers = self._oauth_headers()
+        oauth_err: str | None = None
         if oauth_headers:
             resp = self.oauth_http.get(f"{OAUTH_BASE}/api/v1/me", headers=oauth_headers)
             if resp.status_code == 200:
@@ -265,10 +275,18 @@ class RedditSession(RedditAuthenticatedReadMixin):
                     raise UpstreamError("Reddit /api/v1/me returned non-JSON") from exc
                 if isinstance(body, dict) and body.get("name"):
                     return body
-            elif resp.status_code not in (401, 403) or not self.http.has_cookie("reddit_session"):
-                self._raise_for_http_status(resp)
+                oauth_err = f"oauth.reddit.com 200 unexpected payload: {resp.text[:160]}"
+            else:
+                oauth_err = f"oauth.reddit.com {resp.status_code}: {resp.text[:160]}"
+                if resp.status_code not in (401, 403) or not self.http.has_cookie("reddit_session"):
+                    self._raise_for_http_status(resp)
 
         resp = self.http.get(f"{OLD_REDDIT}/api/me.json")
+        if not (200 <= resp.status_code < 300) and oauth_err:
+            raise PermissionDeniedError(
+                f"{oauth_err} | old.reddit.com {resp.status_code}: {resp.text[:160]}",
+                upstream_status=resp.status_code,
+            )
         self._raise_for_http_status(resp)
         try:
             body = resp.json()

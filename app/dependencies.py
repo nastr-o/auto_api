@@ -130,13 +130,11 @@ def _get_default_cookie_session(request: Request) -> RedditSession | None:
             sess = RedditSession.from_cookie(
                 cookies=parsed,
                 min_delay=settings.min_delay,
-                user_agent=settings.user_agent,
             )
         elif isinstance(parsed, str):
             sess = RedditSession.from_cookie(
                 reddit_session_cookie=parsed,
                 min_delay=settings.min_delay,
-                user_agent=settings.user_agent,
             )
         else:
             raise AuthenticationError("REDDIT_COOKIES_JSON must be a JSON cookie array or string")
@@ -276,7 +274,6 @@ def mint_cookie_token(
         cookies=cookies,
         cookie_header=cookie_header,
         min_delay=settings.min_delay,
-        user_agent=settings.user_agent,
     )
     token = store.mint(session, password="")
     return _build_token_response(token, settings, session.username)
