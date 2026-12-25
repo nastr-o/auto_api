@@ -1,4 +1,4 @@
-"""Cookie + modhash Reddit session client against old.reddit.com."""
+"""Cookie + modhash / token_v2 Reddit session client."""
 import re
 import threading
 from typing import Any
@@ -28,9 +28,11 @@ from app.normalizers import (
     validate_username,
 )
 
+OAUTH_BASE = "https://oauth.reddit.com"
+
 
 class RedditSession(RedditAuthenticatedReadMixin):
-    """Represents a logged-in Reddit account backed by session cookies and modhash."""
+    """Represents a logged-in Reddit account backed by browser cookies (token_v2 and/or reddit_session)."""
 
     _source_name = "session"
 
@@ -41,15 +43,34 @@ class RedditSession(RedditAuthenticatedReadMixin):
         min_delay: float = 1.0,
         otp: str | None = None,
         totp_secret: str | None = None,
+        user_agent: str | None = None,
     ):
         self.username = username
         self.password = password
         self.otp = otp
         self.totp_secret = totp_secret
         self._used_one_time_otp = False
+        self.user_agent = user_agent or "script:reddit-api:v2.0 (by /u/auto-api)"
         self.http = RateLimitedSession(min_delay=min_delay, browser_mode=True)
+        self.oauth_http = RateLimitedSession(
+            min_delay=min_delay,
+            browser_mode=False,
+            user_agent=self.user_agent,
+        )
         self.modhash: str | None = None
         self._auth_lock = threading.RLock()
+
+    def has_token_v2(self) -> bool:
+        return bool(self.http.get_cookie("token_v2"))
+
+    def _oauth_headers(self) -> dict[str, str]:
+        token_v2 = self.http.get_cookie("token_v2")
+        if not token_v2:
+            return {}
+        return {
+            "Authorization": f"Bearer {token_v2}",
+            "User-Agent": self.user_agent,
+        }
 
     @classmethod
     def from_cookie(
@@ -58,6 +79,7 @@ class RedditSession(RedditAuthenticatedReadMixin):
         cookies: list[dict[str, Any]] | None = None,
         cookie_header: str | None = None,
         min_delay: float = 1.0,
+        user_agent: str | None = None,
     ) -> "RedditSession":
         """Create and verify a session from a `reddit_session` value, cookie array, or Cookie header."""
         jar_items: list[dict[str, Any]] = []
@@ -103,21 +125,27 @@ class RedditSession(RedditAuthenticatedReadMixin):
                     "secure": True,
                 })
 
-        if not any(c["name"] == "reddit_session" and c["value"] for c in jar_items):
-            raise AuthenticationError("Provide a valid reddit_session cookie")
+        has_auth_cookie = any(
+            c["name"] in ("reddit_session", "token_v2") and c["value"]
+            for c in jar_items
+        )
+        if not has_auth_cookie:
+            raise AuthenticationError("Provide a valid reddit_session or token_v2 cookie")
 
-        session = cls(username="", password="", min_delay=min_delay)
+        session = cls(username="", password="", min_delay=min_delay, user_agent=user_agent)
         session.http.import_cookies(jar_items)
         profile = session.me()
         name = profile.get("name")
         if not name:
-            raise AuthenticationError("Supplied reddit_session cookie is invalid or expired")
+            raise AuthenticationError("Supplied Reddit cookies are invalid or expired")
         session.username = str(name)
-        session.modhash = profile.get("modhash") or None
-        if not session.modhash:
-            session.refresh_modhash()
-        if not session.modhash:
-            raise AuthenticationError("Could not obtain modhash for the supplied cookie session")
+
+        if not session.has_token_v2():
+            session.modhash = profile.get("modhash") or None
+            if not session.modhash:
+                session.refresh_modhash()
+            if not session.modhash:
+                raise AuthenticationError("Could not obtain modhash for the supplied cookie session")
         return session
 
     # ---------- auth ----------
@@ -140,7 +168,7 @@ class RedditSession(RedditAuthenticatedReadMixin):
         with self._auth_lock:
             if not self.password:
                 raise AuthenticationError(
-                    "Cookie-imported session expired; supply a fresh reddit_session cookie"
+                    "Cookie-imported session expired; supply fresh Reddit cookies"
                 )
             data = {
                 "user": self.username,
@@ -192,7 +220,7 @@ class RedditSession(RedditAuthenticatedReadMixin):
         with self._auth_lock:
             if not self.password:
                 raise AuthenticationError(
-                    "Cookie-imported session expired; supply a fresh reddit_session cookie"
+                    "Cookie-imported session expired; supply fresh Reddit cookies"
                 )
             if self._used_one_time_otp and not self.totp_secret:
                 raise AuthenticationError(
@@ -227,6 +255,19 @@ class RedditSession(RedditAuthenticatedReadMixin):
                 self.modhash = match.group(1) if match else None
 
     def me(self) -> dict[str, Any]:
+        oauth_headers = self._oauth_headers()
+        if oauth_headers:
+            resp = self.oauth_http.get(f"{OAUTH_BASE}/api/v1/me", headers=oauth_headers)
+            if resp.status_code == 200:
+                try:
+                    body = resp.json()
+                except ValueError as exc:
+                    raise UpstreamError("Reddit /api/v1/me returned non-JSON") from exc
+                if isinstance(body, dict) and body.get("name"):
+                    return body
+            elif resp.status_code not in (401, 403) or not self.http.has_cookie("reddit_session"):
+                self._raise_for_http_status(resp)
+
         resp = self.http.get(f"{OLD_REDDIT}/api/me.json")
         self._raise_for_http_status(resp)
         try:
@@ -275,6 +316,19 @@ class RedditSession(RedditAuthenticatedReadMixin):
 
     def _get_json_endpoint(self, path: str, params: dict[str, Any] | None = None) -> Any:
         merged = {**(params or {}), "raw_json": 1}
+        oauth_headers = self._oauth_headers()
+        if oauth_headers:
+            resp = self.oauth_http.get(
+                f"{OAUTH_BASE}{path}",
+                params=merged,
+                headers=oauth_headers,
+            )
+            self._raise_for_http_status(resp)
+            try:
+                return resp.json()
+            except ValueError as exc:
+                raise UpstreamError(f"Reddit returned non-JSON for {path}") from exc
+
         resp = self.http.get(f"{OLD_REDDIT}{path}", params=merged)
         self._raise_for_http_status(resp)
         try:
@@ -283,9 +337,25 @@ class RedditSession(RedditAuthenticatedReadMixin):
             raise UpstreamError(f"Reddit returned non-JSON for {path}") from exc
 
     def set_view(self, path: str, data: dict[str, Any] | None = None) -> Any:
-        """POST a form to old.reddit.com with cookie + modhash, relogging in once if expired."""
+        """POST a form to oauth.reddit.com (if token_v2 present) or old.reddit.com with cookie + modhash."""
         safe_path = validate_api_path(path)
         payload = dict(data or {})
+        oauth_headers = self._oauth_headers()
+        if oauth_headers:
+            resp = self.oauth_http.post(
+                f"{OAUTH_BASE}{safe_path}",
+                data=payload,
+                headers=oauth_headers,
+            )
+            self._raise_for_http_status(resp)
+            try:
+                errors = extract_json_errors(resp.json())
+            except ValueError:
+                errors = []
+            if errors:
+                raise UpstreamError(f"Reddit rejected request: {errors}", upstream_status=resp.status_code)
+            return resp
+
         used_modhash = self.modhash
         headers: dict[str, str] = {}
         if used_modhash:
@@ -349,8 +419,9 @@ class RedditSession(RedditAuthenticatedReadMixin):
         nsfw: bool = False,
         spoiler: bool = False,
     ) -> dict[str, Any]:
+        bool_flag = "true" if self.has_token_v2() else "on"
         data = build_submit_payload(
-            subreddit, title, text=text, url=url, nsfw=nsfw, spoiler=spoiler, bool_flag="on"
+            subreddit, title, text=text, url=url, nsfw=nsfw, spoiler=spoiler, bool_flag=bool_flag
         )
         resp = self.set_view("/api/submit", data)
         try:

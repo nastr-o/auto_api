@@ -211,7 +211,7 @@ class SessionStore:
 
         if not session.logged_in():
             session.login()
-        elif not session.modhash:
+        elif not session.modhash and not session.has_token_v2():
             session.refresh_modhash()
         return session
 

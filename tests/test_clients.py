@@ -123,19 +123,22 @@ class RedditSessionTests(unittest.TestCase):
             sess.relogin()
 
     def test_from_cookie_accepts_browser_json_array_and_cookie_header(self):
-        me_ok = _make_resp(200, {"data": {"name": "alice", "modhash": "uh_abcdef1234"}})
+        oauth_me_ok = _make_resp(200, {"name": "alice", "total_karma": 100})
         cookie_export = [
             {"domain": ".reddit.com", "expirationDate": 1813759500.5, "name": "reddit_session", "path": "/", "secure": True, "value": "rs_val"},
             {"domain": ".reddit.com", "name": "token_v2", "path": "/", "secure": True, "value": "tv2_val"},
             {"domain": ".reddit.com", "name": "csrf_token", "path": "/", "secure": True, "value": "csrf_val"},
         ]
-        with patch("app.http_client.RateLimitedSession.get", return_value=me_ok):
+        with patch("app.http_client.RateLimitedSession.get", return_value=oauth_me_ok) as get_mock:
             sess = RedditSession.from_cookie(cookies=cookie_export, min_delay=0.0)
+        self.assertEqual(sess.username, "alice")
+        self.assertTrue(sess.has_token_v2())
         self.assertTrue(sess.http.has_cookie("reddit_session"))
         self.assertTrue(sess.http.has_cookie("token_v2"))
         self.assertTrue(sess.http.has_cookie("csrf_token"))
+        self.assertEqual(get_mock.call_args.kwargs["headers"]["Authorization"], "Bearer tv2_val")
 
-        with patch("app.http_client.RateLimitedSession.get", return_value=me_ok):
+        with patch("app.http_client.RateLimitedSession.get", return_value=oauth_me_ok):
             sess2 = RedditSession.from_cookie(
                 cookie_header="reddit_session=rs2; token_v2=tv2; loid=l1",
                 min_delay=0.0,
@@ -182,19 +185,22 @@ class RedditSessionTests(unittest.TestCase):
             sess.relogin()
 
     def test_from_cookie_accepts_browser_json_array_and_cookie_header(self):
-        me_ok = _make_resp(200, {"data": {"name": "alice", "modhash": "uh_abcdef1234"}})
+        oauth_me_ok = _make_resp(200, {"name": "alice", "total_karma": 100})
         cookie_export = [
             {"domain": ".reddit.com", "expirationDate": 1813759500.5, "name": "reddit_session", "path": "/", "secure": True, "value": "rs_val"},
             {"domain": ".reddit.com", "name": "token_v2", "path": "/", "secure": True, "value": "tv2_val"},
             {"domain": ".reddit.com", "name": "csrf_token", "path": "/", "secure": True, "value": "csrf_val"},
         ]
-        with patch("app.http_client.RateLimitedSession.get", return_value=me_ok):
+        with patch("app.http_client.RateLimitedSession.get", return_value=oauth_me_ok) as get_mock:
             sess = RedditSession.from_cookie(cookies=cookie_export, min_delay=0.0)
+        self.assertEqual(sess.username, "alice")
+        self.assertTrue(sess.has_token_v2())
         self.assertTrue(sess.http.has_cookie("reddit_session"))
         self.assertTrue(sess.http.has_cookie("token_v2"))
         self.assertTrue(sess.http.has_cookie("csrf_token"))
+        self.assertEqual(get_mock.call_args.kwargs["headers"]["Authorization"], "Bearer tv2_val")
 
-        with patch("app.http_client.RateLimitedSession.get", return_value=me_ok):
+        with patch("app.http_client.RateLimitedSession.get", return_value=oauth_me_ok):
             sess2 = RedditSession.from_cookie(
                 cookie_header="reddit_session=rs2; token_v2=tv2; loid=l1",
                 min_delay=0.0,

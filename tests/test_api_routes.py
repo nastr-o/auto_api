@@ -73,7 +73,7 @@ class ApiRoutesTests(unittest.TestCase):
                     json={
                         "cookies": [
                             {"domain": ".reddit.com", "expirationDate": 1813759500.1, "name": "reddit_session", "path": "/", "secure": True, "value": "secret_cookie_val"},
-                            {"domain": ".reddit.com", "name": "token_v2", "path": "/", "secure": True, "value": "tv2"},
+                            {"domain": ".reddit.com", "name": "csrf_token", "path": "/", "secure": True, "value": "csrf"},
                         ]
                     },
                 )
@@ -255,7 +255,7 @@ class ApiRoutesTests(unittest.TestCase):
                 reddit_cookies_json=cookies_json,
             )
         )
-        me_resp = _resp(200, {"data": {"name": "env_user", "modhash": "uh_env123456"}})
+        me_resp = _resp(200, {"name": "env_user", "total_karma": 50})
         vote_resp = _resp(200, {"json": {"errors": []}})
         listing_resp = _resp(200, {"data": {"after": None, "before": None, "children": []}})
 
@@ -267,7 +267,7 @@ class ApiRoutesTests(unittest.TestCase):
             )
             with patch("app.http_client.RateLimitedSession.get", side_effect=[me_resp, listing_resp]), patch(
                 "app.http_client.RateLimitedSession.post", return_value=vote_resp
-            ):
+            ) as post_mock:
                 read_res = client.get("/r/python/posts", headers={"X-API-Key": "render-api-key"})
                 vote_res = client.post(
                     "/vote",
@@ -277,6 +277,7 @@ class ApiRoutesTests(unittest.TestCase):
             self.assertEqual(read_res.status_code, 200)
             self.assertEqual(read_res.json()["source"], "session")
             self.assertEqual(vote_res.status_code, 200)
+            self.assertEqual(post_mock.call_args.kwargs["headers"]["Authorization"], "Bearer tv2_env")
 
 
 if __name__ == "__main__":

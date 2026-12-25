@@ -127,9 +127,17 @@ def _get_default_cookie_session(request: Request) -> RedditSession | None:
         except ValueError as exc:
             raise AuthenticationError("Invalid REDDIT_COOKIES_JSON format") from exc
         if isinstance(parsed, list):
-            sess = RedditSession.from_cookie(cookies=parsed, min_delay=settings.min_delay)
+            sess = RedditSession.from_cookie(
+                cookies=parsed,
+                min_delay=settings.min_delay,
+                user_agent=settings.user_agent,
+            )
         elif isinstance(parsed, str):
-            sess = RedditSession.from_cookie(reddit_session_cookie=parsed, min_delay=settings.min_delay)
+            sess = RedditSession.from_cookie(
+                reddit_session_cookie=parsed,
+                min_delay=settings.min_delay,
+                user_agent=settings.user_agent,
+            )
         else:
             raise AuthenticationError("REDDIT_COOKIES_JSON must be a JSON cookie array or string")
         request.app.state.default_cookie_session = sess
@@ -186,14 +194,14 @@ def smart_read(request: Request, kind: str, **kwargs: Any) -> dict[str, Any]:
         if not has_valid_api_key(request, settings):
             raise AuthenticationError("Missing or invalid API key")
 
-    last_err: RedditAPIError | None = None
+    last_err: tuple[str, RedditAPIError] | None = None
     if oauth.enabled:
         try:
             return getattr(oauth, kind)(**kwargs)
         except (ValidationError, NotFoundError):
             raise
         except _FALLBACK_ERRORS as exc:
-            last_err = exc
+            last_err = ("OAuth", exc)
 
     if settings.reddit_cookies_json:
         try:
@@ -203,7 +211,7 @@ def smart_read(request: Request, kind: str, **kwargs: Any) -> dict[str, Any]:
         except (ValidationError, NotFoundError):
             raise
         except _FALLBACK_ERRORS as exc:
-            last_err = exc
+            last_err = ("Cookie session", exc)
 
     if scrape.enabled:
         try:
@@ -213,12 +221,13 @@ def smart_read(request: Request, kind: str, **kwargs: Any) -> dict[str, Any]:
         except RedditAPIError as exc:
             if last_err is None:
                 raise
+            label, prev_exc = last_err
             raise ServiceUnavailableError(
-                f"OAuth path failed ({last_err.message}) and scrape fallback failed ({exc.message})"
+                f"{label} path failed ({prev_exc.message}) and scrape fallback failed ({exc.message})"
             ) from exc
 
     if last_err is not None:
-        raise last_err
+        raise last_err[1]
     raise ServiceUnavailableError("No read backend is enabled (configure OAuth or scrape fallback)")
 
 
@@ -267,6 +276,7 @@ def mint_cookie_token(
         cookies=cookies,
         cookie_header=cookie_header,
         min_delay=settings.min_delay,
+        user_agent=settings.user_agent,
     )
     token = store.mint(session, password="")
     return _build_token_response(token, settings, session.username)

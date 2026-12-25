@@ -164,6 +164,13 @@ class RateLimitedSession:
         with self._session_lock:
             return any(c.name == name for c in self.session.cookies)
 
+    def get_cookie(self, name: str) -> str | None:
+        with self._session_lock:
+            for c in self.session.cookies:
+                if c.name == name and c.value:
+                    return c.value
+            return None
+
     def export_cookies(self) -> list[dict[str, Any]]:
         """Serialize cookies as plain JSON-safe dicts (no pickle)."""
         with self._session_lock:
