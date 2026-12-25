@@ -1,0 +1,380 @@
+"""Cookie + modhash Reddit session client against old.reddit.com."""
+import re
+import threading
+from typing import Any
+
+from app.clients.base import (
+    RedditAuthenticatedReadMixin,
+    build_submit_payload,
+    extract_comment_result,
+    extract_submit_result,
+)
+from app.errors import (
+    AuthenticationError,
+    NotFoundError,
+    PermissionDeniedError,
+    RateLimitError,
+    RedditAPIError,
+    ServiceUnavailableError,
+    UpstreamError,
+)
+from app.http_client import OLD_REDDIT, RateLimitedSession, parse_retry_after
+from app.normalizers import (
+    extract_json_errors,
+    validate_api_path,
+    validate_choice,
+    validate_fullname,
+    validate_subreddit,
+    validate_username,
+)
+
+
+class RedditSession(RedditAuthenticatedReadMixin):
+    """Represents a logged-in Reddit account backed by session cookies and modhash."""
+
+    _source_name = "session"
+
+    def __init__(
+        self,
+        username: str,
+        password: str = "",
+        min_delay: float = 1.0,
+        otp: str | None = None,
+        totp_secret: str | None = None,
+    ):
+        self.username = username
+        self.password = password
+        self.otp = otp
+        self.totp_secret = totp_secret
+        self._used_one_time_otp = False
+        self.http = RateLimitedSession(min_delay=min_delay, browser_mode=True)
+        self.modhash: str | None = None
+        self._auth_lock = threading.RLock()
+
+    @classmethod
+    def from_cookie(
+        cls,
+        reddit_session_cookie: str | None = None,
+        cookies: list[dict[str, Any]] | None = None,
+        cookie_header: str | None = None,
+        min_delay: float = 1.0,
+    ) -> "RedditSession":
+        """Create and verify a session from a `reddit_session` value, cookie array, or Cookie header."""
+        jar_items: list[dict[str, Any]] = []
+
+        if cookies:
+            for item in cookies:
+                if not isinstance(item, dict) or not item.get("name") or item.get("value") is None:
+                    continue
+                raw_exp = item.get("expires") if item.get("expires") is not None else item.get("expirationDate")
+                expires = int(float(raw_exp)) if raw_exp is not None else None
+                jar_items.append({
+                    "name": str(item["name"]),
+                    "value": str(item["value"]),
+                    "domain": str(item.get("domain") or ".reddit.com"),
+                    "path": str(item.get("path") or "/"),
+                    "expires": expires,
+                    "secure": bool(item.get("secure", True)),
+                })
+        elif cookie_header:
+            for part in cookie_header.split(";"):
+                if "=" not in part:
+                    continue
+                name, val = part.split("=", 1)
+                name, val = name.strip(), val.strip()
+                if name and val:
+                    jar_items.append({
+                        "name": name,
+                        "value": val,
+                        "domain": ".reddit.com",
+                        "path": "/",
+                        "secure": True,
+                    })
+        elif reddit_session_cookie:
+            cookie_val = reddit_session_cookie.strip()
+            if cookie_val.lower().startswith("reddit_session="):
+                cookie_val = cookie_val.split("=", 1)[1].strip()
+            if cookie_val:
+                jar_items.append({
+                    "name": "reddit_session",
+                    "value": cookie_val,
+                    "domain": ".reddit.com",
+                    "path": "/",
+                    "secure": True,
+                })
+
+        if not any(c["name"] == "reddit_session" and c["value"] for c in jar_items):
+            raise AuthenticationError("Provide a valid reddit_session cookie")
+
+        session = cls(username="", password="", min_delay=min_delay)
+        session.http.import_cookies(jar_items)
+        profile = session.me()
+        name = profile.get("name")
+        if not name:
+            raise AuthenticationError("Supplied reddit_session cookie is invalid or expired")
+        session.username = str(name)
+        session.modhash = profile.get("modhash") or None
+        if not session.modhash:
+            session.refresh_modhash()
+        if not session.modhash:
+            raise AuthenticationError("Could not obtain modhash for the supplied cookie session")
+        return session
+
+    # ---------- auth ----------
+
+    def _compute_otp(self) -> str | None:
+        if self.totp_secret:
+            try:
+                import pyotp
+            except ImportError as exc:
+                raise ServiceUnavailableError(
+                    "pyotp is required for TOTP 2FA automation"
+                ) from exc
+            try:
+                return pyotp.TOTP(self.totp_secret).now()
+            except Exception as exc:
+                raise AuthenticationError(f"Invalid TOTP secret: {exc}") from exc
+        return self.otp
+
+    def login(self) -> None:
+        with self._auth_lock:
+            if not self.password:
+                raise AuthenticationError(
+                    "Cookie-imported session expired; supply a fresh reddit_session cookie"
+                )
+            data = {
+                "user": self.username,
+                "passwd": self.password,
+                "rem": "true",
+                "api_type": "json",
+            }
+            otp_code = self._compute_otp()
+            if otp_code:
+                data["otp"] = otp_code
+                if not self.totp_secret:
+                    self._used_one_time_otp = True
+
+            resp = self.http.post(f"{OLD_REDDIT}/api/login", data=data)
+            try:
+                errors = extract_json_errors(resp.json())
+            except ValueError:
+                errors = []
+
+            if resp.status_code >= 500:
+                raise UpstreamError(
+                    f"Reddit login service error ({resp.status_code})",
+                    upstream_status=resp.status_code,
+                )
+            if resp.status_code != 200 or errors:
+                raise AuthenticationError(
+                    f"Reddit login failed ({resp.status_code}): {errors or resp.text[:200]}",
+                    upstream_status=resp.status_code,
+                )
+            if not self.http.has_cookie("reddit_session"):
+                raise AuthenticationError("Login succeeded but no reddit_session cookie was issued")
+            self.refresh_modhash()
+            if not self.modhash:
+                raise AuthenticationError("Login succeeded but no CSRF modhash was returned")
+
+    def logged_in(self) -> bool:
+        try:
+            profile = self.me()
+            name = profile.get("name")
+            if bool(name) and name.lower() == self.username.lower():
+                if profile.get("modhash"):
+                    self.modhash = profile["modhash"]
+                return True
+            return False
+        except Exception:
+            return False
+
+    def relogin(self) -> None:
+        with self._auth_lock:
+            if not self.password:
+                raise AuthenticationError(
+                    "Cookie-imported session expired; supply a fresh reddit_session cookie"
+                )
+            if self._used_one_time_otp and not self.totp_secret:
+                raise AuthenticationError(
+                    "Session expired and cannot auto-relogin without a TOTP secret"
+                )
+            self.http.clear_cookies()
+            self.modhash = None
+            self.login()
+
+    def _relogin_if_needed(self, failed_modhash: str | None) -> None:
+        """Avoid concurrent re-login stampedes when multiple threads fail together."""
+        with self._auth_lock:
+            if failed_modhash is not None and self.modhash not in (None, failed_modhash):
+                return
+            self.relogin()
+
+    def refresh_modhash(self) -> None:
+        with self._auth_lock:
+            try:
+                self.modhash = self.me().get("modhash") or None
+            except RedditAPIError:
+                self.modhash = None
+            if not self.modhash:
+                resp = self.http.get(f"{OLD_REDDIT}/")
+                self._raise_for_http_status(resp)
+                html_text = resp.text
+                match = (
+                    re.search(r'data-uh="([a-z0-9]{10,})"', html_text)
+                    or re.search(r'name="uh"[^>]*value="([a-z0-9]{10,})"', html_text)
+                    or re.search(r"modhash['\"]?\s*[:=]\s*['\"]([a-z0-9]{10,})", html_text)
+                )
+                self.modhash = match.group(1) if match else None
+
+    def me(self) -> dict[str, Any]:
+        resp = self.http.get(f"{OLD_REDDIT}/api/me.json")
+        self._raise_for_http_status(resp)
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise UpstreamError("Reddit /api/me.json returned non-JSON") from exc
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, dict):
+            raise UpstreamError("Reddit /api/me.json returned unexpected structure")
+        return data
+
+    def _current_username(self) -> str:
+        return self.username
+
+    # ---------- core HTTP helpers ----------
+
+    @staticmethod
+    def _raise_for_http_status(resp: Any) -> None:
+        if 200 <= resp.status_code < 300:
+            return
+        snippet = resp.text[:200]
+        if resp.status_code == 401:
+            raise AuthenticationError("Reddit session unauthorized", upstream_status=401)
+        if resp.status_code == 403:
+            raise PermissionDeniedError(f"Reddit forbidden: {snippet}", upstream_status=403)
+        if resp.status_code == 404:
+            raise NotFoundError(f"Reddit resource not found: {snippet}", upstream_status=404)
+        if resp.status_code == 429:
+            raise RateLimitError(
+                "Reddit rate limit exceeded",
+                upstream_status=429,
+                retry_after=parse_retry_after(resp.headers.get("Retry-After")),
+            )
+        raise UpstreamError(f"Reddit returned {resp.status_code}: {snippet}", upstream_status=resp.status_code)
+
+    @staticmethod
+    def _needs_reauth(resp: Any, errors: list[Any]) -> bool:
+        if resp.status_code in (401, 403):
+            return True
+        if "you must be logged in" in resp.text.lower():
+            return True
+        for err in errors:
+            if isinstance(err, (list, tuple)) and err and str(err[0]) == "USER_REQUIRED":
+                return True
+        return False
+
+    def _get_json_endpoint(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        merged = {**(params or {}), "raw_json": 1}
+        resp = self.http.get(f"{OLD_REDDIT}{path}", params=merged)
+        self._raise_for_http_status(resp)
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise UpstreamError(f"Reddit returned non-JSON for {path}") from exc
+
+    def set_view(self, path: str, data: dict[str, Any] | None = None) -> Any:
+        """POST a form to old.reddit.com with cookie + modhash, relogging in once if expired."""
+        safe_path = validate_api_path(path)
+        payload = dict(data or {})
+        used_modhash = self.modhash
+        headers: dict[str, str] = {}
+        if used_modhash:
+            payload.setdefault("uh", used_modhash)
+            headers["X-Modhash"] = used_modhash
+
+        resp = self.http.post(f"{OLD_REDDIT}{safe_path}", data=payload, headers=headers)
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+        errors = extract_json_errors(body)
+
+        if self._needs_reauth(resp, errors):
+            self._relogin_if_needed(used_modhash)
+            headers = {}
+            if self.modhash:
+                payload["uh"] = self.modhash
+                headers["X-Modhash"] = self.modhash
+            resp = self.http.post(f"{OLD_REDDIT}{safe_path}", data=payload, headers=headers)
+            try:
+                body = resp.json()
+            except ValueError:
+                body = None
+            errors = extract_json_errors(body)
+
+        self._raise_for_http_status(resp)
+        if errors:
+            raise UpstreamError(f"Reddit rejected request: {errors}", upstream_status=resp.status_code)
+        return resp
+
+    # ---------- writes ----------
+
+    def vote(self, fullname: str, direction: int) -> None:
+        fn = validate_fullname(fullname)
+        self.set_view("/api/vote", {"id": fn, "dir": direction, "rank": 10})
+
+    def save(self, fullname: str) -> None:
+        fn = validate_fullname(fullname)
+        self.set_view("/api/save", {"id": fn})
+
+    def unsave(self, fullname: str) -> None:
+        fn = validate_fullname(fullname)
+        self.set_view("/api/unsave", {"id": fn})
+
+    def comment(self, parent_fullname: str, text: str) -> dict[str, Any]:
+        parent = validate_fullname(parent_fullname)
+        resp = self.set_view("/api/comment", {"parent": parent, "text": text, "api_type": "json"})
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise UpstreamError("Reddit comment response returned non-JSON") from exc
+        return extract_comment_result(body)
+
+    def submit(
+        self,
+        subreddit: str,
+        title: str,
+        text: str | None = None,
+        url: str | None = None,
+        nsfw: bool = False,
+        spoiler: bool = False,
+    ) -> dict[str, Any]:
+        data = build_submit_payload(
+            subreddit, title, text=text, url=url, nsfw=nsfw, spoiler=spoiler, bool_flag="on"
+        )
+        resp = self.set_view("/api/submit", data)
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise UpstreamError("Reddit submit response returned non-JSON") from exc
+        return extract_submit_result(body)
+
+    def subscribe(self, subreddit: str, action: str = "sub") -> None:
+        sr = validate_subreddit(subreddit)
+        valid_action = validate_choice(action, ("sub", "unsub"), "action")
+        self.set_view("/api/subscribe", {"action": valid_action, "sr_name": sr})
+
+    def edit(self, fullname: str, text: str) -> None:
+        fn = validate_fullname(fullname)
+        self.set_view("/api/editusertext", {"thing_id": fn, "text": text, "api_type": "json"})
+
+    def delete(self, fullname: str) -> None:
+        fn = validate_fullname(fullname)
+        self.set_view("/api/del", {"id": fn})
+
+    def send_message(self, to: str, subject: str, text: str) -> None:
+        recipient = validate_username(to)
+        self.set_view(
+            "/api/compose",
+            {"to": recipient, "subject": subject, "text": text, "api_type": "json"},
+        )

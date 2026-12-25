@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: reddit-api
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    envVars:
+      - key: API_KEY
+        generateValue: true
+      - key: MASTER_KEY
+        generateValue: true
+      - key: PROTECT_PUBLIC_ROUTES
+        value: "true"
+      - key: ALLOW_SCRAPE_FALLBACK
+        value: "true"
+      - key: ALLOW_RAW_ACT
+        value: "false"
+      - key: REDDIT_CLIENT_ID
+        sync: false
+      - key: REDDIT_CLIENT_SECRET
+        sync: false
+      - key: REDDIT_REFRESH_TOKEN
+        sync: false
+      - key: REDDIT_USER_AGENT
+        value: script:reddit-api:v2.0 (by /u/yourusername)
