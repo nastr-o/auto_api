@@ -17,7 +17,12 @@ from app.dependencies import (
     require_public_route_guard,
 )
 from app.errors import AuthenticationError, PermissionDeniedError, RedditAPIError
-from app.models import CookieLoginRequest, LoginRequest, OAuthExchangeRequest
+from app.models import (
+    CookieLoginRequest,
+    LoginRequest,
+    OAuthExchangeRequest,
+    OAuthSignInRequest,
+)
 
 router = APIRouter(tags=["auth"])
 
@@ -111,6 +116,17 @@ def oauth_authorize_url(
 def oauth_exchange(body: OAuthExchangeRequest, request: Request) -> dict[str, Any]:
     _, _, oauth, _ = get_app_state(request)
     return oauth.exchange_code(body.code, redirect_uri=body.redirect_uri)
+
+
+@router.post("/oauth/sign-in", dependencies=[Depends(require_api_key_if_configured)])
+def oauth_sign_in(body: OAuthSignInRequest, request: Request) -> dict[str, Any]:
+    """Attach a Reddit account (refresh token or Infinity deep-link handoff) for this process.
+
+    After this call the anonymous ``installed_client`` session is replaced by the account, so
+    votes, replies, saves and submissions act as that user, exactly like a signed-in Infinity.
+    """
+    _, _, oauth, _ = get_app_state(request)
+    return oauth.sign_in(body.refresh_token)
 
 
 @router.get("/oauth/callback")

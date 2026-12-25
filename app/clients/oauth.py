@@ -36,10 +36,12 @@ from app.errors import (
     NotFoundError,
     PermissionDeniedError,
     RateLimitError,
+    RedditAPIError,
     RedditRouteBlockedError,
     RedditUnavailableError,
     ServiceUnavailableError,
     UpstreamError,
+    ValidationError,
 )
 from app.http_client import RateLimitedSession, parse_retry_after
 from app.normalizers import (
@@ -121,6 +123,39 @@ class _ClientIdRateWindow:
 
 CLIENT_ID_RATE_WINDOW = _ClientIdRateWindow()
 
+# Patcheddit's default third-party client (SpoofClientPatch RedReader 1.27). Patched apps ship this
+# as an installed app with an empty secret, so it needs no user setup and can still read Reddit and,
+# once signed in, act on the account (vote/comment/save) on that account's own permission.
+REDREADER_CLIENT_ID = "yH0aTnJEt6qUgGn835B4vg"
+REDREADER_REDIRECT_URI = "redreader://rr_oauth_redir"
+REDREADER_USER_AGENT = "org.quantumbadger.redreader/1.27"
+# Reddit's documented User-Agent grammar; the RedReader UA is not in it but Reddit accepts it for
+# that client, so it bypasses validate_user_agent.
+_DEFAULT_USER_AGENTS = frozenset({"", "web:auto-api:v2.0 (by /u/auto-api)"})
+
+
+def _client_identity(settings: Settings) -> tuple[str, str, str]:
+    """``(client_id, client_secret, redirect_uri)`` for the configured Reddit client.
+
+    An explicit ``REDDIT_CLIENT_ID`` always wins. With none configured (and no script-app
+    username/password), fall back to Patcheddit's RedReader 1.27 default client so the gateway
+    works like a patched third-party app out of the box, including signed-in writes.
+    """
+    client_id = (settings.client_id or "").strip()
+    if client_id:
+        return client_id, (settings.client_secret or "").strip(), settings.redirect_uri
+    script_app = bool(settings.username and settings.password)
+    if script_app:
+        # A script app needs its own client id; RedReader's is an installed app.
+        return "", "", settings.redirect_uri
+    default_redirects = {
+        "",
+        "http://localhost:8080/oauth/callback",
+        "https://localhost:8080/oauth/callback",
+    }
+    redirect = "" if settings.redirect_uri in default_redirects else settings.redirect_uri
+    return REDREADER_CLIENT_ID, "", (redirect or REDREADER_REDIRECT_URI)
+
 
 def _basic_auth(client_id: str, client_secret: str, *, installed: bool) -> str:
     """Infinity sends Basic base64("client_id:"); script apps include the secret."""
@@ -134,16 +169,17 @@ class OAuthClient(RedditAuthenticatedReadMixin):
     _source_name = "oauth"
 
     def __init__(self, settings: Settings):
-        self.enabled = bool(settings.oauth_has_app_auth)
-        self.client_id = settings.client_id
-        self.client_secret = settings.client_secret
+        self.client_id, self.client_secret, self.redirect_uri = _client_identity(settings)
+        self.using_default_client = self.client_id == REDREADER_CLIENT_ID and not settings.client_id
+        self.enabled = bool(self.client_id)
         self.username = settings.username
         self.password = settings.password
         self.refresh_token = settings.refresh_token
-        self.redirect_uri = settings.redirect_uri
-        self.user_agent = (
-            validate_user_agent(settings.user_agent) if settings.user_agent else settings.user_agent
-        )
+        raw_ua = (settings.user_agent or "").strip()
+        if self.using_default_client and raw_ua in _DEFAULT_USER_AGENTS:
+            # Patcheddit pairs the RedReader client with its own User-Agent.
+            raw_ua = REDREADER_USER_AGENT
+        self.user_agent = validate_user_agent(raw_ua) if raw_ua else raw_ua
         self.max_ratelimit_wait = settings.max_ratelimit_wait
         self.grant_override = self._normalize_grant(settings.oauth_grant)
 
@@ -238,6 +274,62 @@ class OAuthClient(RedditAuthenticatedReadMixin):
         """Writes use a logged-in grant, exactly like an Infinity account session."""
         self.can_write = self._refresh_token_writable()
 
+    def sign_in(self, refresh_token: str) -> dict[str, Any]:
+        """Attach a Reddit account to this gateway, exactly like signing into a patched Infinity.
+
+        Accepts either a refresh token, or a "code=..." / "access=..." handoff from the mobile
+        app (Infinity deep-links ``infinity://localhost?code=...`` / ``?access_token=...``). The
+        account then drives every read and write (vote, reply, save, ...) from this process.
+        """
+        if not self.enabled:
+            raise ServiceUnavailableError("OAuth is not configured")
+        value = (refresh_token or "").strip()
+        if not value:
+            raise ValidationError("A Reddit refresh token (or code=/access= value) is required")
+
+        supplied_code: str | None = None
+        supplied_access: str | None = None
+        for prefix in ("code=", "access_token=", "access="):
+            if value.startswith(prefix):
+                supplied = value.split("=", 1)[1]
+                if prefix.startswith("code"):
+                    supplied_code = supplied
+                else:
+                    supplied_access = supplied
+                value = supplied
+                break
+
+        with self._token_lock:
+            if supplied_code:
+                result = self.exchange_code(supplied_code)
+            else:
+                previous = (self.refresh_token, self._token, self._expires_at, self._code_access_token)
+                self.refresh_token = value
+                self._token = value if supplied_access else None
+                self._expires_at = 0.0  # re-check (or re-issue) on the next authenticated call
+                self._code_access_token = False
+                self._cached_username = None
+                self._refresh_can_write()
+                try:
+                    # Validate immediately so a bad token is rejected here, not on first read.
+                    # The refresh token itself is the proof; only touch the network for access=
+                    # handoffs, where a fresh access token must be re-issued before use.
+                    if supplied_access:
+                        self._token = None
+                    self._fetch_token(force=True)
+                except RedditAPIError:
+                    self.refresh_token, self._token, self._expires_at, self._code_access_token = previous
+                    self._cached_username = None
+                    self._refresh_can_write()
+                    raise
+                result = {"ok": True, "scope": None, "refresh_token": self.refresh_token}
+            self._refresh_can_write()
+        try:
+            me = self.me()
+        except RedditAPIError:
+            me = None
+        return {**result, "grant": self.grant_kind, "account": me and me.get("name")}
+
     def has_account(self) -> bool:
         """True when a signed-in (refresh-token/code) session exists; anonymous otherwise."""
         if self.refresh_token or self._code_access_token:
@@ -321,10 +413,11 @@ class OAuthClient(RedditAuthenticatedReadMixin):
                 upstream_status=403,
             )
         if resp.status_code != 200:
-            raise UpstreamError(
-                f"Reddit OAuth token fetch failed ({resp.status_code}): {resp.text[:200]}",
-                upstream_status=resp.status_code,
-            )
+            message = f"Reddit OAuth token fetch failed ({resp.status_code}): {resp.text[:200]}"
+            if resp.status_code in (400, 422):
+                # invalid_grant / invalid_token - the refresh token (or code) itself is rejected.
+                raise AuthenticationError(message, upstream_status=resp.status_code)
+            raise UpstreamError(message, upstream_status=resp.status_code)
         try:
             payload = resp.json()
         except ValueError as exc:

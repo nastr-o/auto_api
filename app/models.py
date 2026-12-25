@@ -30,6 +30,16 @@ class OAuthExchangeRequest(BaseModel):
     redirect_uri: Optional[str] = None
 
 
+class OAuthSignInRequest(BaseModel):
+    """Sign this gateway into a Reddit account, like signing into a patched Infinity."""
+
+    refresh_token: str = Field(
+        ...,
+        min_length=1,
+        description="Refresh token from Infinity/Reddit, or a code=/access= handoff value",
+    )
+
+
 class VoteRequest(BaseModel):
     fullname: str = Field(..., description="Reddit fullname, e.g. t3_abc123 or t1_xyz")
     direction: Literal[1, 0, -1] = Field(..., description="1=up, 0=clear, -1=down")

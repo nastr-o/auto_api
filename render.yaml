@@ -18,8 +18,9 @@ services:
         value: "true"
       - key: ALLOW_RAW_ACT
         value: "false"
-      # Infinity-For-Reddit / Patcheddit OAuth. Empty client ID = the RedReader 1.27
-      # default credential that Patcheddit patches into third-party apps.
+      # Infinity-For-Reddit / Patcheddit OAuth. Empty client ID = Patcheddit's RedReader
+      # 1.27 default client (anonymous reads out of the box). Set a refresh token here,
+      # or POST /oauth/sign-in at runtime, to enable votes/replies/saves.
       - key: REDDIT_CLIENT_ID
         sync: false
       - key: REDDIT_CLIENT_SECRET
@@ -31,7 +32,7 @@ services:
       - key: REDDIT_DEVICE_ID
         value: DO_NOT_TRACK_THIS_DEVICE
       - key: REDDIT_USER_AGENT
-        value: android:ml.docilealligator.infinityforreddit:v6.0.0 (by /u/yourusername)
+        sync: false
       - key: REDDIT_ALWAYS_SHOW_MEDIA
         value: "true"
       - key: REDDIT_SR_DETAIL

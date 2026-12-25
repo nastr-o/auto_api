@@ -48,9 +48,29 @@ app/
 | `/r/all`, `/r/all-*` | rewrite the path to `…/.json` | identical |
 | Hidden posts | 403 JSON `reason=private|banned|quarantined` counts as missing | identical |
 
-The RedReader 1.27 credentials Patcheddit ships (`REDREADER_CLIENT_ID_BASE64` → `yH0aTnJEt6qUgGn835B4vg`,
-`redreader://rr_oauth_redir`, `org.quantumbadger.redreader/1.27`) are the fallback client when `REDDIT_CLIENT_ID` is
-empty, so the gateway works out of the box on Render.
+Patcheddit's RedReader 1.27 default client (`yH0aTnJEt6qUgGn835B4vg`, redirect `redreader://rr_oauth_redir`,
+UA `org.quantumbadger.redreader/1.27`) is used automatically when `REDDIT_CLIENT_ID` is empty, so the gateway reads
+Reddit out of the box. Set `REDDIT_CLIENT_ID` (redirect `infinity://localhost`) only if you want a private client and
+its own 600 req / 10 min budget.
+
+## Adding an account (votes, replies, saves)
+
+The gateway behaves like an Infinity install: anonymous `installed_client` reads until you sign in, then every
+call acts as your account. Two ways:
+
+- **Persistent:** set `REDDIT_REFRESH_TOKEN` (and let it restart).
+- **Runtime, as Infinity does:** `POST /oauth/sign-in` with the refresh token, or the deep-link handoff
+  (`code=…` / `access_token=…`). It is kept in memory for this process, so re-send after a redeploy.
+
+```bash
+curl -X POST "$URL/oauth/sign-in" -H "X-API-Key: $API_KEY" \
+     -H "Content-Type: application/json" -d '{"refresh_token": "..."}'
+# -> {"ok": true, "grant": "code_refresh", "account": "yourname"}
+```
+
+After that `/vote` (`direction: 1` up, `-1` down, `0` clear), `/comment` (reply to a `t1_` comment or `t3_` post),
+`/save`, `/submit`, `/subscribe`, `/hide`, `/edit`, `/delete` all run as the account. `GET /health` reports
+`oauth_writes: true`.
 
 ## Local Setup
 
@@ -70,10 +90,10 @@ uvicorn app.main:app --host 127.0.0.1 --port 8080
 2. Render generates `API_KEY` and `MASTER_KEY`. Send `X-API-Key: <API_KEY>` (or `Authorization: Bearer <API_KEY>`) on
    protected calls.
 3. OAuth variables:
-   - **Recommended:** set `REDDIT_CLIENT_ID` (an installed app you created at <https://www.reddit.com/prefs/apps/>,
-     redirect URI `infinity://localhost`), optionally `REDDIT_REFRESH_TOKEN` for account reads and writes, and
-     `REDDIT_USER_AGENT` in Infinity's `android:<package>:<version> (by /u/<user>)` form.
-   - **Simplest:** leave `REDDIT_CLIENT_ID` empty and the gateway uses Patcheddit's RedReader default credential.
+   - **Default:** leave `REDDIT_CLIENT_ID` empty and Patcheddit's RedReader client is used (reads work immediately).
+   - **Signed-in:** set `REDDIT_REFRESH_TOKEN`, or call `POST /oauth/sign-in` after deploy.
+   - **Own client:** set `REDDIT_CLIENT_ID` to an installed app from <https://www.reddit.com/prefs/apps/>
+     (redirect `infinity://localhost`), with `REDDIT_USER_AGENT` in Infinity's form (empty = RedReader's UA).
    - `REDDIT_OAUTH_GRANT=auto|user|installed` - `auto` mirrors a patched app (saved session first, anonymous
      otherwise), `user` requires the refresh token, `installed` serves anonymous reads only.
 4. **Reddit blocks most datacenter IP ranges**, including Render's, on both `oauth.reddit.com` and the token endpoint.
