@@ -54,10 +54,14 @@ class SessionStore:
         key_path: str,
         master_key: str = "",
         ttl_seconds: int = 30 * 24 * 3600,
+        user_agent: str | None = None,
+        proxy_url: str | None = None,
     ):
         self.path = path
         self.key_path = key_path
         self.ttl_seconds = ttl_seconds
+        self.user_agent = user_agent
+        self.proxy_url = proxy_url
         self._lock = threading.RLock()
         self._live: dict[str, RedditSession] = {}
         self._saved_digests: dict[str, str] = {}
@@ -201,6 +205,8 @@ class SessionStore:
             password=password,
             min_delay=float(rec.get("min_delay", 1.0)),
             totp_secret=totp_secret,
+            user_agent=self.user_agent,
+            proxy_url=self.proxy_url,
         )
         try:
             cookies = json.loads(raw_cookies)

@@ -146,6 +146,24 @@ def _get_default_cookie_session(request: Request) -> RedditSession | None:
         return sess
 
 
+def require_lookup_client(
+    request: Request,
+) -> Iterator[OAuthClient | RedditSession]:
+    """Resolve a client able to perform authenticated/writable Reddit lookups (``/by_id``)."""
+    settings, store, oauth, _ = get_app_state(request)
+    if oauth.grant_kind is not None:
+        return oauth
+    token = extract_bearer(request)
+    if token and not _is_admin_bearer(token, settings):
+        return _resolve_session(store, token)
+    if settings.protect_public_routes and settings.api_key:
+        if not has_valid_api_key(request, settings):
+            raise AuthenticationError("Missing or invalid API key")
+    raise PermissionDeniedError(
+        "This lookup needs Reddit OAuth (REDDIT_CLIENT_ID) or a bearer session token"
+    )
+
+
 def get_write_client(request: Request) -> Iterator[RedditSession | OAuthClient]:
     """Resolve either the caller's RedditSession or the server's logged-in OAuth/cookie client."""
     settings, store, oauth, _ = get_app_state(request)
@@ -158,7 +176,7 @@ def get_write_client(request: Request) -> Iterator[RedditSession | OAuthClient]:
             store.persist(token)
         return
 
-    if oauth.can_write:
+    if oauth.has_account():
         if settings.api_key and not has_valid_api_key(request, settings):
             raise AuthenticationError("Missing or invalid API key")
         yield oauth
@@ -220,6 +238,12 @@ def smart_read(request: Request, kind: str, **kwargs: Any) -> dict[str, Any]:
             return getattr(scrape, kind)(**kwargs)
         except (ValidationError, NotFoundError):
             raise
+        except AttributeError as exc:
+            # Infinity-only reads (wiki, flair, user about, ...) have no scrape equivalent.
+            raise ServiceUnavailableError(
+                "This endpoint needs a Reddit OAuth or session backend; "
+                "the anonymous scrape fallback cannot serve it"
+            ) from exc
         except RedditAPIError as exc:
             if last_err is None:
                 raise

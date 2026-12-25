@@ -9,9 +9,19 @@ except ImportError:  # pragma: no cover - checked dynamically at HTML parse time
 
 from app.clients.base import RedditReadMixin
 from app.config import Settings
-from app.errors import NotFoundError, ServiceUnavailableError, UpstreamError
+from app.errors import (
+    NotFoundError,
+    PermissionDeniedError,
+    RedditRouteBlockedError,
+    ServiceUnavailableError,
+    UpstreamError,
+)
 from app.http_client import OLD_REDDIT, RateLimitedSession
-from app.normalizers import normalize_listing
+from app.normalizers import (
+    is_reddit_route_block,
+    is_reddit_security_block_html,
+    normalize_listing,
+)
 
 
 def _parse_iso_timestamp(value: str | None) -> float | None:
@@ -53,10 +63,26 @@ class ScrapeClient(RedditReadMixin):
         resp = self.http.get(f"{OLD_REDDIT}{path}", params=merged)
         if resp.status_code == 404:
             raise NotFoundError(f"Reddit resource not found for {path}", upstream_status=404)
+        if resp.status_code == 403:
+            if is_reddit_route_block(resp.status_code, resp.headers, resp.text):
+                raise RedditRouteBlockedError(
+                    "Reddit blocked this old.reddit.com endpoint with an HTML 403 response "
+                    "(route blocked, disallowed User-Agent, or blocked IP/proxy)"
+                )
+            raise PermissionDeniedError(
+                f"old.reddit returned 403 for {path}",
+                upstream_status=403,
+            )
         if resp.status_code != 200:
             raise UpstreamError(
                 f"old.reddit returned {resp.status_code} for {path}",
                 upstream_status=resp.status_code,
+            )
+        if is_reddit_security_block_html(resp.text):
+            raise PermissionDeniedError(
+                "Reddit blocked this request with a network security page "
+                "(configure OAuth2 or an outbound proxy)",
+                upstream_status=403,
             )
         try:
             return resp.json()
@@ -74,23 +100,52 @@ class ScrapeClient(RedditReadMixin):
         path, params = self._build_listing_request(subreddit, sort, limit, time_filter, after)
         params["raw_json"] = 1
         resp = self.http.get(f"{OLD_REDDIT}{path}", params=params)
+        if resp.status_code == 403 and is_reddit_route_block(resp.status_code, resp.headers, resp.text):
+            raise RedditRouteBlockedError(
+                "Reddit blocked old.reddit.com scraping with an HTML 403 response "
+                "(configure OAuth2 or an outbound proxy)"
+            )
+        if is_reddit_security_block_html(resp.text):
+            raise PermissionDeniedError(
+                "Reddit blocked old.reddit.com scraping with a network security page "
+                "(configure OAuth2 or an outbound proxy)",
+                upstream_status=403,
+            )
         if resp.status_code == 200:
             try:
                 return normalize_listing(resp.json(), source="old-reddit-json")
             except (ValueError, UpstreamError):
                 pass
-        sr = path.split("/")[2]
-        valid_sort = path.split("/")[3].removesuffix(".json")
-        return self._list_posts_html(sr, valid_sort, limit)
+        parts = path.split("/")
+        sr = parts[2]
+        valid_sort = parts[3].removesuffix(".json")
+        return self._list_posts_html(sr, valid_sort, limit, time_filter=params.get("t"), after=after)
 
-    def _list_posts_html(self, subreddit: str, sort: str, limit: int) -> dict[str, Any]:
+    def _list_posts_html(
+        self,
+        subreddit: str,
+        sort: str,
+        limit: int,
+        time_filter: str | None = None,
+        after: str | None = None,
+    ) -> dict[str, Any]:
         if BeautifulSoup is None:
             raise ServiceUnavailableError(
                 "beautifulsoup4 is required for HTML scrape fallback"
             )
-        resp = self.http.get(f"{OLD_REDDIT}/r/{subreddit}/{sort}/", params={"limit": limit})
+        query_params: dict[str, Any] = {"limit": limit}
+        if time_filter:
+            query_params["t"] = time_filter
+        if after:
+            query_params["after"] = after
+        resp = self.http.get(f"{OLD_REDDIT}/r/{subreddit}/{sort}/", params=query_params)
         if resp.status_code == 404:
             raise NotFoundError(f"Subreddit /r/{subreddit} not found", upstream_status=404)
+        if resp.status_code == 403 or is_reddit_security_block_html(resp.text):
+            raise PermissionDeniedError(
+                f"Reddit blocked HTML fallback for /r/{subreddit} ({resp.status_code})",
+                upstream_status=resp.status_code,
+            )
         if resp.status_code != 200:
             raise UpstreamError(
                 f"old.reddit returned {resp.status_code} for /r/{subreddit}",

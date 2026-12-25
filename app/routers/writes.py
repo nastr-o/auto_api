@@ -50,6 +50,24 @@ def unsave(
     return {"ok": True, "unsaved": req.fullname}
 
 
+@router.post("/hide")
+def hide(
+    req: FullNameRequest,
+    client: RedditSession | OAuthClient = Depends(get_write_client),
+) -> dict[str, Any]:
+    client.hide(req.fullname, True)
+    return {"ok": True, "hidden": req.fullname}
+
+
+@router.post("/unhide")
+def unhide(
+    req: FullNameRequest,
+    client: RedditSession | OAuthClient = Depends(get_write_client),
+) -> dict[str, Any]:
+    client.hide(req.fullname, False)
+    return {"ok": True, "hidden": False, "fullname": req.fullname}
+
+
 @router.post("/comment")
 def comment(
     req: CommentRequest,

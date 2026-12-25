@@ -28,9 +28,27 @@ class PermissionDeniedError(RedditAPIError):
         super().__init__(403, message, upstream_status=upstream_status)
 
 
+class RedditRouteBlockedError(PermissionDeniedError):
+    """Raised when Reddit returns a 403 HTML block with no WWW-Authenticate header."""
+
+    def __init__(self, message: str = "Reddit blocked this endpoint with an HTML 403 response"):
+        super().__init__(message, upstream_status=403)
+
+
 class NotFoundError(RedditAPIError):
     def __init__(self, message: str, upstream_status: int | None = None):
         super().__init__(404, message, upstream_status=upstream_status)
+
+
+class RedditUnavailableError(NotFoundError):
+    """A post/comment exists but Reddit hides it (private, banned, quarantined).
+
+    Patcheddit's ``RedditInfoResponsePatch.isUnavailablePost`` treats a 403 JSON body with one of
+    these reasons as "missing", so aggregated lookups keep going instead of aborting.
+    """
+
+    def __init__(self, message: str = "Reddit resource is private, banned, or quarantined"):
+        super().__init__(message, upstream_status=403)
 
 
 class ValidationError(RedditAPIError):

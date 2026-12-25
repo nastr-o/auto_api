@@ -138,10 +138,32 @@ class ApiRoutesTests(unittest.TestCase):
             bad_cb = client.get("/oauth/callback?code=abc&state=wrong")
             self.assertEqual(bad_cb.status_code, 401)
 
-            with patch("app.http_client.RateLimitedSession.post", return_value=token_exchange_resp):
+            with patch("app.http_client.RateLimitedSession.post", return_value=token_exchange_resp) as post_mock:
                 cb = client.get(f"/oauth/callback?code=authcode123&state={state}")
             self.assertEqual(cb.status_code, 200)
             self.assertEqual(cb.json()["refresh_token"], "ref_tok_1")
+            self.assertEqual(
+                post_mock.call_args.kwargs["data"]["redirect_uri"],
+                "http://localhost:8080/oauth/callback",
+            )
+
+            # Custom redirect_uri preserved across authorize-url -> callback, and error handled cleanly
+            custom_auth = client.get(
+                "/oauth/authorize-url?redirect_uri=myapp://oauth_callback",
+                headers={"X-API-Key": "srv-key"},
+            )
+            custom_state = custom_auth.json()["state"]
+            denied_cb = client.get(f"/oauth/callback?state={custom_state}&error=access_denied")
+            self.assertEqual(denied_cb.status_code, 401)
+            self.assertIn("access_denied", denied_cb.json()["detail"])
+
+            # /info, /comments/{post_id}/comment/{comment_id}, /comments/{post_id}/more routes wired
+            with patch.object(app.state.oauth, "info", return_value={"items": [], "after": None, "before": None, "source": "oauth"}):
+                self.assertEqual(client.get("/info?id=t3_p1").status_code, 200)
+            with patch.object(app.state.oauth, "comment_context", return_value={"post": {}, "comments": [], "source": "oauth"}):
+                self.assertEqual(client.get("/comments/p1/comment/c1?context=2").status_code, 200)
+            with patch.object(app.state.oauth, "more_comments", return_value={"post_id": "p1", "comments": [], "source": "oauth"}):
+                self.assertEqual(client.get("/comments/p1/more?children=c1,c2").status_code, 200)
 
             # Server OAuth writes now work when API_KEY is supplied
             no_key_vote = client.post("/vote", json={"fullname": "t3_p1", "direction": 1})

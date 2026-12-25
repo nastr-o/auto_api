@@ -91,7 +91,13 @@ class SessionStoreTests(unittest.TestCase):
         token = store.mint(sess, password="secret")
 
         # Simulate server restart by clearing live cache
-        store2 = SessionStore(path=self.store_path, key_path=self.key_path, ttl_seconds=60)
+        store2 = SessionStore(
+            path=self.store_path,
+            key_path=self.key_path,
+            ttl_seconds=60,
+            user_agent="web:custom-agent:v1.0 (by /u/tester)",
+            proxy_url="http://127.0.0.1:8888",
+        )
         with patch.object(
             RedditSession,
             "me",
@@ -101,6 +107,8 @@ class SessionStoreTests(unittest.TestCase):
             self.assertIsNotNone(rebuilt)
             login_mock.assert_not_called()
             self.assertEqual(rebuilt.modhash, "uh_restored123")
+            self.assertEqual(rebuilt.user_agent, "web:custom-agent:v1.0 (by /u/tester)")
+            self.assertEqual(rebuilt.http.session.proxies.get("https"), "http://127.0.0.1:8888")
             self.assertTrue(rebuilt.http.has_cookie("reddit_session"))
 
         # Force expiration of multiple tokens and ensure single flush

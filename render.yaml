@@ -6,6 +6,8 @@ services:
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
     healthCheckPath: /health
     envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.6"
       - key: API_KEY
         generateValue: true
       - key: MASTER_KEY
@@ -16,11 +18,25 @@ services:
         value: "true"
       - key: ALLOW_RAW_ACT
         value: "false"
+      # Infinity-For-Reddit / Patcheddit OAuth. Empty client ID = the RedReader 1.27
+      # default credential that Patcheddit patches into third-party apps.
       - key: REDDIT_CLIENT_ID
         sync: false
       - key: REDDIT_CLIENT_SECRET
         sync: false
       - key: REDDIT_REFRESH_TOKEN
         sync: false
+      - key: REDDIT_OAUTH_GRANT
+        value: auto
+      - key: REDDIT_DEVICE_ID
+        value: DO_NOT_TRACK_THIS_DEVICE
       - key: REDDIT_USER_AGENT
-        value: script:reddit-api:v2.0 (by /u/yourusername)
+        value: android:ml.docilealligator.infinityforreddit:v6.0.0 (by /u/yourusername)
+      - key: REDDIT_ALWAYS_SHOW_MEDIA
+        value: "true"
+      - key: REDDIT_SR_DETAIL
+        value: "true"
+      # Reddit blocks most datacenter IPs (including Render's). Set a residential/ISP
+      # proxy here when /health and /r/{sub}/posts start returning 403 blocks.
+      - key: OUTBOUND_PROXY
+        sync: false

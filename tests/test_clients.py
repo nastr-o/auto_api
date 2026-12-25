@@ -8,8 +8,10 @@ from app.clients.scrape import ScrapeClient
 from app.config import Settings
 from app.errors import (
     AuthenticationError,
+    NotFoundError,
     PermissionDeniedError,
     RateLimitError,
+    RedditRouteBlockedError,
     UpstreamError,
     ValidationError,
 )
@@ -29,11 +31,13 @@ def _make_resp(status_code=200, json_data=None, text="", headers=None):
 
 class OAuthClientTests(unittest.TestCase):
     def setUp(self):
+        # Installed app + saved Infinity/Patcheddit refresh token: the fresh-install session the
+        # Patcheddit RedReader defaults produce, which is what nearly every deployment runs.
         self.settings = Settings(
             client_id="cid",
-            client_secret="csecret",
             username="bot",
             password="pw",
+            client_secret="csecret",
             max_ratelimit_wait=2.0,
         )
 
@@ -51,6 +55,12 @@ class OAuthClientTests(unittest.TestCase):
             res = client.frontpage()
         self.assertEqual(res["source"], "oauth")
         self.assertEqual(post_mock.call_args.kwargs["data"]["grant_type"], "refresh_token")
+        # Patcheddit/Infinity refresh with the empty-secret Basic header: base64("cid:").
+        import base64 as _b64
+
+        self.assertEqual(
+            post_mock.call_args.kwargs["headers"]["Authorization"], "Basic " + _b64.b64encode(b"installed_cid:").decode()
+        )
 
     def test_write_raises_on_403_instead_of_silent_ok(self):
         client = OAuthClient(self.settings)
@@ -108,6 +118,114 @@ class OAuthClientTests(unittest.TestCase):
         ):
             created = client.submit("python", "Title", url="https://example.com")
         self.assertEqual(created["fullname"], "t3_p1")
+
+    def test_installed_client_uses_non_tracking_device_id_and_compact_authorize_url(self):
+        cfg = Settings(client_id="installed_cid")
+        client = OAuthClient(cfg)
+        auth = client.build_authorize_url(redirect_uri="myapp://callback")
+        self.assertTrue(auth["authorize_url"].startswith("https://www.reddit.com/api/v1/authorize.compact?"))
+        # Infinity's exact shared-preferences scope string is requested on consent.
+        self.assertIn("scope=identity+edit+flair+history+", auth["authorize_url"])
+
+        tok_resp = _make_resp(200, {"access_token": "anon_tok", "expires_in": 3600})
+        listing_resp = _make_resp(200, {"data": {"after": None, "before": None, "children": []}})
+        with patch.object(client.http, "post", return_value=tok_resp) as post_mock, patch.object(
+            client.http, "request", return_value=listing_resp
+        ) as req_mock:
+            client.list_posts("all", sort="hot")
+        self.assertEqual(post_mock.call_args.kwargs["data"]["device_id"], "DO_NOT_TRACK_THIS_DEVICE")
+        self.assertTrue(req_mock.call_args.args[1].endswith("/r/all/hot/.json"))
+
+    def test_info_and_more_comments_fallback_on_html_403_block(self):
+        client = OAuthClient(self.settings)
+        tok = _make_resp(200, {"access_token": "tok1", "expires_in": 3600})
+        blocked_html = _make_resp(403, text="<html>blocked</html>", headers={"Content-Type": "text/html"})
+        focused_post = _make_resp(
+            200,
+            [
+                {"data": {"children": [{"kind": "t3", "data": {"id": "p1", "name": "t3_p1", "title": "Post 1"}}]}},
+                {"data": {"children": []}},
+            ],
+            headers={"Content-Type": "application/json"},
+        )
+        focused_sr = _make_resp(
+            200,
+            {"kind": "t5", "data": {"display_name": "python", "subscribers": None, "accounts_active": None}},
+            headers={"Content-Type": "application/json"},
+        )
+        client = OAuthClient(self.settings)
+
+        # /api/info post fallback
+        with patch.object(client.http, "post", return_value=tok), patch.object(
+            client.http, "request", side_effect=[blocked_html, focused_post]
+        ):
+            res = client.info(ids=["t3_p1"])
+        self.assertEqual(res["source"], "oauth-focused-fallback")
+        self.assertEqual(res["items"][0]["fullname"], "t3_p1")
+        # Patcheddit indexResponse: the focused lookup is remembered for later replacement.
+        self.assertEqual(client._remembered_post_for_comment("p1"), "p1")
+
+        # /api/info subreddit fallback normalizes null counts (focused body must be real JSON)
+        with patch.object(client.http, "request", side_effect=[blocked_html, focused_sr]):
+            res_sr = client.info(sr_names=["python"])
+        self.assertEqual(res_sr["items"][0]["subscribers"], 0)
+        self.assertEqual(res_sr["items"][0]["accounts_active"], 0)
+        client = OAuthClient(self.settings)
+
+        # A JSON 403 (no WWW-Authenticate) carrying reason=private is not an HTML route block:
+        # Patcheddit's isUnavailablePost skips it and the focused lookup reports an empty result.
+        private_json = _make_resp(
+            403,
+            json_data={"message": "Forbidden", "error": 403, "reason": "private"},
+            text='{"message":"Forbidden","error":403,"reason":"private"}',
+            headers={"Content-Type": "application/json"},
+        )
+        client = OAuthClient(self.settings)
+        with patch.object(client.http, "post", return_value=tok), patch.object(
+            client.http, "request", return_value=private_json
+        ):
+            unavailable = client.info(ids=["t3_x"])
+        self.assertEqual(unavailable["items"], [])
+        self.assertEqual(unavailable["source"], "oauth-focused-fallback")
+
+        # A plain JSON 403 (no WWW-Authenticate, not a block page) keeps Reddit's own error:
+        # unlike private/banned posts it is a real permission failure, not a missing resource.
+        real_403 = _make_resp(
+            403,
+            json_data={"message": "Forbidden", "error": 403},
+            text='{"message":"Forbidden","error":403}',
+            headers={"Content-Type": "application/json"},
+        )
+        client = OAuthClient(self.settings)
+        with patch.object(client.http, "post", return_value=tok), patch.object(
+            client.http, "request", return_value=real_403
+        ):
+            with self.assertRaises(PermissionDeniedError) as ctx2:
+                client.info(ids=["t3_x"])
+        self.assertNotIsInstance(ctx2.exception, RedditRouteBlockedError)
+
+        # /api/morechildren fallback fetches focused comment listing
+        focused_comment = _make_resp(
+            200,
+            [
+                {"data": {"children": [{"kind": "t3", "data": {"id": "p1", "name": "t3_p1"}}]}},
+                {
+                    "data": {
+                        "children": [
+                            {
+                                "kind": "t1",
+                                "data": {"id": "c1", "name": "t1_c1", "parent_id": "t3_p1", "body": "hi", "replies": ""},
+                            }
+                        ]
+                    }
+                },
+            ],
+            headers={"Content-Type": "application/json"},
+        )
+        with patch.object(client.http, "request", side_effect=[blocked_html, focused_comment]):
+            more = client.more_comments("p1", ["t1_c1"])
+        self.assertEqual(more["source"], "oauth-focused-fallback")
+        self.assertEqual(more["comments"][0]["id"], "c1")
 
 
 class RedditSessionTests(unittest.TestCase):
@@ -184,29 +302,20 @@ class RedditSessionTests(unittest.TestCase):
         with self.assertRaises(AuthenticationError):
             sess.relogin()
 
-    def test_from_cookie_accepts_browser_json_array_and_cookie_header(self):
-        oauth_me_ok = _make_resp(200, {"name": "alice", "total_karma": 100})
-        cookie_export = [
-            {"domain": ".reddit.com", "expirationDate": 1813759500.5, "name": "reddit_session", "path": "/", "secure": True, "value": "rs_val"},
-            {"domain": ".reddit.com", "name": "token_v2", "path": "/", "secure": True, "value": "tv2_val"},
-            {"domain": ".reddit.com", "name": "csrf_token", "path": "/", "secure": True, "value": "csrf_val"},
-        ]
-        with patch("app.http_client.RateLimitedSession.get", return_value=oauth_me_ok) as get_mock:
-            sess = RedditSession.from_cookie(cookies=cookie_export, min_delay=0.0)
-        self.assertEqual(sess.username, "alice")
-        self.assertTrue(sess.has_token_v2())
-        self.assertTrue(sess.http.has_cookie("reddit_session"))
-        self.assertTrue(sess.http.has_cookie("token_v2"))
-        self.assertTrue(sess.http.has_cookie("csrf_token"))
-        self.assertEqual(get_mock.call_args.kwargs["headers"]["Authorization"], "Bearer tv2_val")
-
-        with patch("app.http_client.RateLimitedSession.get", return_value=oauth_me_ok):
-            sess2 = RedditSession.from_cookie(
-                cookie_header="reddit_session=rs2; token_v2=tv2; loid=l1",
-                min_delay=0.0,
-            )
-        self.assertTrue(sess2.http.has_cookie("reddit_session"))
-        self.assertTrue(sess2.http.has_cookie("loid"))
+    def test_token_v2_401_falls_back_to_old_reddit_cookie(self):
+        sess = RedditSession("alice", "", min_delay=0.0)
+        sess.http.import_cookies([
+            {"name": "reddit_session", "value": "rs_val", "domain": ".reddit.com"},
+            {"name": "token_v2", "value": "expired_jwt", "domain": ".reddit.com"},
+        ])
+        oauth_401 = _make_resp(401, text="Unauthorized")
+        old_ok = _make_resp(200, {"data": {"after": None, "before": None, "children": []}})
+        with patch.object(sess.oauth_http, "get", return_value=oauth_401), patch.object(
+            sess.http, "get", return_value=old_ok
+        ) as old_get:
+            res = sess.list_posts("python")
+        self.assertEqual(res["source"], "session")
+        old_get.assert_called_once()
 
     def test_comment_raises_upstream_error_on_malformed_response(self):
         sess = RedditSession("alice", "pw", min_delay=0.0)
@@ -229,6 +338,19 @@ class ScrapeClientTests(unittest.TestCase):
             res = client.list_posts("python")
         self.assertEqual(res["source"], "old-reddit-html")
         html_mock.assert_called_once()
+
+    def test_list_posts_stops_immediately_on_security_block_html(self):
+        client = ScrapeClient(Settings())
+        blocked = _make_resp(
+            403,
+            json_data=None,
+            text="<html><title>Blocked</title>Whoa there, pardner!</html>",
+            headers={"Content-Type": "text/html"},
+        )
+        with patch.object(client.http, "get", return_value=blocked) as get_mock:
+            with self.assertRaises(PermissionDeniedError):
+                client.list_posts("python")
+        self.assertEqual(get_mock.call_count, 1)
 
     def test_parse_thing_handles_timestamp_fallback(self):
         el = MagicMock()

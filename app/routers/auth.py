@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Form, Query, Request
 from app.clients.oauth import DEFAULT_SCOPES, OAuthClient
 from app.clients.reddit_session import RedditSession
 from app.dependencies import (
+    _is_admin_bearer,
     extract_bearer,
     get_app_state,
     get_authenticated_client,
@@ -15,28 +16,27 @@ from app.dependencies import (
     require_api_key_if_configured,
     require_public_route_guard,
 )
-from app.errors import AuthenticationError, RedditAPIError
+from app.errors import AuthenticationError, PermissionDeniedError, RedditAPIError
 from app.models import CookieLoginRequest, LoginRequest, OAuthExchangeRequest
 
 router = APIRouter(tags=["auth"])
 
 
-def _remember_oauth_state(request: Request, state: str) -> None:
+def _remember_oauth_state(request: Request, state: str, redirect_uri: str) -> None:
     states = getattr(request.app.state, "oauth_states", None)
-    if states is None:
-        states = set()
+    if not isinstance(states, dict):
+        states = {}
         request.app.state.oauth_states = states
     if len(states) > 256:
         states.clear()
-    states.add(state)
+    states[state] = redirect_uri
 
 
-def _consume_oauth_state(request: Request, state: str) -> bool:
+def _consume_oauth_state(request: Request, state: str) -> str | None:
     states = getattr(request.app.state, "oauth_states", None)
-    if not isinstance(states, set) or state not in states:
-        return False
-    states.remove(state)
-    return True
+    if not isinstance(states, dict) or state not in states:
+        return None
+    return states.pop(state)
 
 
 @router.get("/health")
@@ -46,6 +46,8 @@ def health(request: Request) -> dict[str, Any]:
         "status": "ok",
         "oauth_reads": oauth.enabled,
         "oauth_writes": oauth.can_write,
+        "oauth_grant": oauth.grant_kind,
+        "oauth_grants": sorted(oauth.allowed_grants()),
         "scrape_fallback": scrape.enabled,
         "api_key_enabled": bool(settings.api_key),
         "raw_act_enabled": settings.allow_raw_act,
@@ -101,7 +103,7 @@ def oauth_authorize_url(
 ) -> dict[str, str]:
     _, _, oauth, _ = get_app_state(request)
     result = oauth.build_authorize_url(scope=scope, redirect_uri=redirect_uri)
-    _remember_oauth_state(request, result["state"])
+    _remember_oauth_state(request, result["state"], result["redirect_uri"])
     return result
 
 
@@ -114,13 +116,19 @@ def oauth_exchange(body: OAuthExchangeRequest, request: Request) -> dict[str, An
 @router.get("/oauth/callback")
 def oauth_callback(
     request: Request,
-    code: str = Query(..., min_length=1),
+    code: Optional[str] = Query(None, min_length=1),
     state: str = Query(..., min_length=1),
+    error: Optional[str] = Query(None),
 ) -> dict[str, Any]:
-    if not _consume_oauth_state(request, state):
+    redirect_uri = _consume_oauth_state(request, state)
+    if redirect_uri is None:
         raise AuthenticationError("Invalid or expired OAuth state")
+    if error:
+        raise AuthenticationError(f"Reddit OAuth authorization denied: {error}")
+    if not code:
+        raise RedditAPIError(400, "Missing OAuth authorization code")
     _, _, oauth, _ = get_app_state(request)
-    return oauth.exchange_code(code)
+    return oauth.exchange_code(code, redirect_uri=redirect_uri)
 
 
 @router.get("/auth/me")
@@ -133,6 +141,21 @@ def whoami(client: RedditSession | OAuthClient = Depends(get_authenticated_clien
         "is_mod": me.get("is_mod"),
         "has_verified_email": me.get("has_verified_email"),
     }
+
+
+@router.get("/api/v1/me")
+def oauth_me(request: Request) -> dict[str, Any]:
+    """Infinity ``/api/v1/me?raw_json=1`` shape (raw Reddit payload)."""
+    settings, store, oauth, _ = get_app_state(request)
+    token = extract_bearer(request)
+    if token and not _is_admin_bearer(token, settings):
+        session = store.resolve(token)
+        if session is None:
+            raise AuthenticationError("Invalid, expired, or revoked bearer token")
+        return session.me()
+    if oauth.grant_kind is None:
+        raise PermissionDeniedError("Configure REDDIT_CLIENT_ID (and a signed-in grant) to use /api/v1/me")
+    return oauth.me()
 
 
 @router.get("/auth/sessions", dependencies=[Depends(require_api_key)])

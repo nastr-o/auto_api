@@ -25,6 +25,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             key_path=cfg.key_path,
             master_key=cfg.master_key,
             ttl_seconds=cfg.session_ttl_seconds,
+            user_agent=cfg.user_agent,
+            proxy_url=cfg.outbound_proxy or None,
         )
         application.state.oauth = OAuthClient(cfg)
         application.state.scrape = ScrapeClient(cfg)

@@ -4,15 +4,20 @@ import unittest
 from app.errors import NotFoundError, UpstreamError, ValidationError
 from app.normalizers import (
     LISTING_SORTS,
+    is_reddit_route_block,
+    is_reddit_security_block_html,
     normalize_comments_response,
     normalize_listing,
     normalize_post,
+    normalize_subreddit_about,
     validate_api_path,
     validate_choice,
     validate_fullname,
     validate_http_url,
     validate_post_id,
+    validate_redirect_uri,
     validate_subreddit,
+    validate_user_agent,
     validate_username,
 )
 
@@ -21,6 +26,7 @@ class ValidatorTests(unittest.TestCase):
     def test_valid_identifiers(self):
         self.assertEqual(validate_subreddit("python"), "python")
         self.assertEqual(validate_subreddit("Ask_Reddit_2"), "Ask_Reddit_2")
+        self.assertEqual(validate_subreddit("all-news"), "all-news")
         self.assertEqual(validate_subreddit("c"), "c")
         self.assertEqual(validate_username("alice-bob_1"), "alice-bob_1")
         self.assertEqual(validate_post_id("t3_1a"), "1a")
@@ -29,7 +35,45 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(validate_fullname("t4_msg99"), "t4_msg99")
         self.assertEqual(validate_api_path("/api/vote"), "/api/vote")
         self.assertEqual(validate_http_url("https://example.com/post"), "https://example.com/post")
+        self.assertEqual(validate_redirect_uri("https://example.com/callback"), "https://example.com/callback")
+        self.assertEqual(validate_redirect_uri("myapp://oauth_callback"), "myapp://oauth_callback")
+        self.assertEqual(validate_user_agent("android:com.example.app:v1.0 (by /u/tester)"), "android:com.example.app:v1.0 (by /u/tester)")
         self.assertEqual(validate_choice("hot", LISTING_SORTS, "sort"), "hot")
+
+    def test_block_detection_and_about_normalization(self):
+        self.assertTrue(is_reddit_route_block(403, {"Content-Type": "text/html; charset=utf-8"}, "blocked"))
+        self.assertFalse(
+            is_reddit_route_block(
+                403,
+                {"Content-Type": "text/html", "WWW-Authenticate": "Bearer"},
+                "blocked",
+            )
+        )
+        self.assertFalse(
+            is_reddit_route_block(
+                403,
+                {"Content-Type": "application/json"},
+                '{"error":403,"reason":"private"}',
+            )
+        )
+        self.assertTrue(is_reddit_security_block_html("<html><head><title>Blocked</title></head></html>"))
+        self.assertTrue(is_reddit_security_block_html("<html><p>Whoa there, pardner!</p></html>"))
+        self.assertTrue(
+            is_reddit_security_block_html("<html>You&#39;ve been blocked by network security.</html>")
+        )
+        self.assertFalse(is_reddit_security_block_html('{"kind":"Listing","data":{}}'))
+
+        about = normalize_subreddit_about({"display_name": "test", "accounts_active": None})
+        self.assertEqual(about["accounts_active"], 0)
+        self.assertEqual(about["subscribers"], 0)
+
+    def test_rejects_bad_oauth_settings(self):
+        for bad_uri in ("", "no-scheme", "https://user@example.com/cb", "https://ok.com\r\nX: 1"):
+            with self.assertRaises(ValidationError):
+                validate_redirect_uri(bad_uri)
+        for bad_ua in ("bad\r\nheader", "non-ascii-\u00e9"):
+            with self.assertRaises(ValidationError):
+                validate_user_agent(bad_ua)
 
     def test_rejects_traversal_and_injection(self):
         for bad_sr in ("../admin", "_bad", "python?x=1", "x" * 25, "foo/bar"):

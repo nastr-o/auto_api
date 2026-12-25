@@ -37,6 +37,11 @@ class Settings:
     refresh_token: str = ""
     redirect_uri: str = "http://localhost:8080/oauth/callback"
     user_agent: str = "web:auto-api:v2.0 (by /u/auto-api)"
+    # Infinity-For-Reddit / Patcheddit OAuth knobs.
+    oauth_grant: str = "auto"  # auto | user | installed
+    oauth_always_show_media: bool = True
+    oauth_sr_detail: bool = True
+    oauth_device_id: str = ""
     reddit_cookies_json: str = ""
     outbound_proxy: str = ""
 
@@ -52,6 +57,11 @@ class Settings:
             self.client_id
             and (self.refresh_token or (self.username and self.password))
         )
+
+    @property
+    def oauth_installed_only(self) -> bool:
+        """True when only Reddit's anonymous ``installed_client`` grant may be used."""
+        return (self.oauth_grant or "").strip().lower() == "installed"
 
 
 def load_settings(env_file: str | None = None) -> Settings:
@@ -86,6 +96,10 @@ def load_settings(env_file: str | None = None) -> Settings:
             "REDDIT_USER_AGENT",
             "web:auto-api:v2.0 (by /u/auto-api)",
         ),
+        oauth_grant=(os.getenv("REDDIT_OAUTH_GRANT") or "auto").strip().lower(),
+        oauth_always_show_media=_parse_bool(os.getenv("REDDIT_ALWAYS_SHOW_MEDIA"), True),
+        oauth_sr_detail=_parse_bool(os.getenv("REDDIT_SR_DETAIL"), True),
+        oauth_device_id=os.getenv("REDDIT_DEVICE_ID", "").strip(),
         reddit_cookies_json=os.getenv("REDDIT_COOKIES_JSON", ""),
         outbound_proxy=os.getenv("OUTBOUND_PROXY", ""),
     )

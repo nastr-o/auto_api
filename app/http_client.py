@@ -6,6 +6,7 @@ import random
 import threading
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 from requests.cookies import create_cookie
@@ -14,6 +15,47 @@ from app.errors import RateLimitError, UpstreamError
 
 OLD_REDDIT = "https://old.reddit.com"
 _SCRUBBED_HEADERS = ("Authorization", "Origin", "Referer", "User-Agent")
+
+
+def is_reddit_host(host: str | None) -> bool:
+    if not host:
+        return False
+    normalized = host.lower().rstrip(".")
+    return normalized == "reddit.com" or normalized.endswith(".reddit.com")
+
+
+class RedditNetworkThrottle:
+    """Shared concurrency + start-rate throttle across Reddit hosts (inspired by Patcheddit)."""
+
+    def __init__(self, max_active: int = 20, starts_per_second: float = 20.0):
+        self._slots = threading.BoundedSemaphore(max(1, max_active))
+        self._interval = 1.0 / max(0.1, starts_per_second)
+        self._rate_lock = threading.Lock()
+        self._next_start = 0.0
+
+    def acquire(self, host: str | None) -> bool:
+        if not is_reddit_host(host):
+            return False
+        self._slots.acquire()
+        try:
+            with self._rate_lock:
+                now = time.monotonic()
+                scheduled = max(now, self._next_start)
+                wait = scheduled - now
+                self._next_start = scheduled + self._interval
+            if wait > 0:
+                time.sleep(wait)
+            return True
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def release(self, acquired: bool) -> None:
+        if acquired:
+            self._slots.release()
+
+
+SHARED_REDDIT_THROTTLE = RedditNetworkThrottle()
 
 
 def parse_retry_after(value: str | None, default: float = 5.0, cap: float = 60.0) -> float:
@@ -125,31 +167,39 @@ class RateLimitedSession:
     def request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
         prepared = self._prepare_kwargs(method, url, kwargs)
         last_exc: requests.RequestException | None = None
+        host = urlparse(url).hostname
 
         for attempt in range(1, self.max_retries + 1):
             self._wait_turn()
+            acquired = SHARED_REDDIT_THROTTLE.acquire(host)
             try:
-                with self._session_lock:
-                    resp = self.session.request(method, url, **prepared)
-            except requests.RequestException as exc:
-                last_exc = exc
-                if attempt == self.max_retries:
-                    raise UpstreamError(f"Upstream request failed: {exc}") from exc
-                time.sleep((2 ** (attempt - 1)) + random.random() * 0.5)
-                continue
+                try:
+                    with self._session_lock:
+                        resp = self.session.request(method, url, **prepared)
+                except requests.RequestException as exc:
+                    last_exc = exc
+                    if attempt == self.max_retries:
+                        raise UpstreamError(f"Upstream request failed: {exc}") from exc
+                    time.sleep((2 ** (attempt - 1)) + random.random() * 0.5)
+                    continue
 
-            if resp.status_code == 429:
-                wait = parse_retry_after(resp.headers.get("Retry-After"))
-                if attempt == self.max_retries:
-                    raise RateLimitError(
-                        "Reddit rate limit (429) exceeded",
-                        upstream_status=429,
-                        retry_after=wait,
-                    )
-                time.sleep(wait + random.random() * 0.5)
-                continue
+                if resp.status_code == 429:
+                    wait = parse_retry_after(resp.headers.get("Retry-After"))
+                    close = getattr(resp, "close", None)
+                    if callable(close):
+                        close()
+                    if attempt == self.max_retries:
+                        raise RateLimitError(
+                            "Reddit rate limit (429) exceeded",
+                            upstream_status=429,
+                            retry_after=wait,
+                        )
+                    time.sleep(wait + random.random() * 0.5)
+                    continue
 
-            return resp
+                return resp
+            finally:
+                SHARED_REDDIT_THROTTLE.release(acquired)
 
         raise UpstreamError(f"Upstream request failed: {last_exc}")
 

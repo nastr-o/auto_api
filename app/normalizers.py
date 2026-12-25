@@ -1,4 +1,5 @@
 """Input validators and canonical Reddit response normalizers."""
+import json
 import posixpath
 import re
 from typing import Any, Iterable
@@ -6,16 +7,137 @@ from urllib.parse import urlparse
 
 from app.errors import NotFoundError, UpstreamError, ValidationError
 
-_SUBREDDIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_]{0,23}$")
+_SUBREDDIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$")
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{3,20}$")
 _POST_ID_RE = re.compile(r"^[A-Za-z0-9]{1,15}$")
 _FULLNAME_RE = re.compile(r"^t[1-8]_[A-Za-z0-9]{1,15}$")
+_BLOCK_TITLE_RE = re.compile(r"<title\b[^>]*>\s*blocked\s*</title\s*>", re.IGNORECASE)
 
 LISTING_SORTS = frozenset({"hot", "new", "rising", "top", "controversial"})
 TIME_FILTERS = frozenset({"hour", "day", "week", "month", "year", "all"})
 SEARCH_SORTS = frozenset({"relevance", "hot", "top", "new", "comments"})
 COMMENT_SORTS = frozenset({"confidence", "top", "new", "controversial", "old", "qa", "best"})
 INBOX_BOXES = frozenset({"inbox", "unread", "messages", "comments", "selfreply", "mentions", "sent"})
+
+
+def is_reddit_route_block(status_code: int, headers: Any, body_text: str = "") -> bool:
+    """Detect Reddit's HTML 403 route block (no WWW-Authenticate), matching Patcheddit."""
+    if status_code != 403:
+        return False
+    hdrs = headers or {}
+    # Case-insensitive header lookup
+    www_auth = None
+    content_type = ""
+    for k, v in hdrs.items():
+        lk = str(k).lower()
+        if lk == "www-authenticate":
+            www_auth = v
+        elif lk == "content-type":
+            content_type = str(v).lower()
+    if www_auth is not None:
+        return False
+    if "text/html" in content_type:
+        return True
+    return is_reddit_security_block_html(body_text)
+
+
+def is_reddit_security_block_html(body_text: str | None) -> bool:
+    """Detect Reddit network-security HTML block pages (matching Patcheddit RedditBlocks)."""
+    if not body_text:
+        return False
+    html = body_text.lstrip("\ufeff").strip()
+    if not html.startswith("<"):
+        return False
+    lowered = (
+        html.lower()
+        .replace("\u2019", "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+    )
+    return bool(
+        _BLOCK_TITLE_RE.search(html)
+        or "you've been blocked by network security" in lowered
+        or "whoa there, pardner" in lowered
+    )
+
+
+def validate_redirect_uri(uri: str) -> str:
+    if not uri or "\r" in uri or "\n" in uri:
+        raise ValidationError("Invalid redirect_uri: must be non-empty without line breaks")
+    parsed = urlparse(uri)
+    if not parsed.scheme or "@" in (parsed.netloc or ""):
+        raise ValidationError(
+            "Invalid redirect_uri: must include a scheme and must not contain user information"
+        )
+    return uri
+
+
+def reddit_route_block_reason(body: Any) -> str | None:
+    """Return the block reason when Reddit answered 200 with a JSON block payload.
+
+    Patcheddit's ``RedditInfoResponsePatch.isUnavailablePost`` treats a 403 JSON body with
+    ``reason`` of private/banned/quarantined as "this post no longer exists"; mirroring that
+    keeps lookups graceful instead of surfacing a hard failure.
+    """
+    if not isinstance(body, dict):
+        return None
+    reason = body.get("reason")
+    if isinstance(reason, str) and reason.lower() in ("private", "banned", "quarantined"):
+        return reason.lower()
+    return None
+
+
+def is_reddit_blocked_json(body: Any) -> bool:
+    return isinstance(body, dict) and (
+        reddit_route_block_reason(body) is not None or "reason" in body
+    )
+
+
+def is_reddit_blocked_body(text: str | None) -> bool:
+    """Detect Reddit's small JSON block payload (``{"reason": "banned"}``)."""
+    if not text:
+        return False
+    stripped = text.strip()
+    if not stripped.startswith("{"):
+        return False
+    try:
+        return is_reddit_blocked_json(json.loads(stripped))
+    except (ValueError, TypeError):
+        return False
+
+
+def is_reddit_unavailable_body(text: str | None) -> bool:
+    """Patcheddit ``isUnavailablePost``: 403 JSON with reason private/banned/quarantined."""
+    if not text:
+        return False
+    try:
+        return reddit_route_block_reason(json.loads(text.strip())) is not None
+    except (ValueError, TypeError):
+        return False
+
+
+def infinity_listing_params() -> dict[str, Any]:
+    """Parameters Infinity-For-Reddit appends to every Reddit read."""
+    return {"raw_json": 1}
+
+
+def validate_user_agent(user_agent: str) -> str:
+    """Validate User-Agent contains only printable ASCII (prevents header injection)."""
+    if "\r" in user_agent or "\n" in user_agent:
+        raise ValidationError("Invalid user_agent: must not contain line breaks")
+    for ch in user_agent:
+        if ch != "\t" and (ord(ch) < 32 or ord(ch) > 126):
+            raise ValidationError("Invalid user_agent: must contain printable ASCII characters")
+    return user_agent
+
+
+def normalize_subreddit_about(data: dict[str, Any]) -> dict[str, Any]:
+    """Supply omitted/null display counters for strict subreddit-about consumers (Patcheddit)."""
+    normalized = dict(data)
+    for key in ("accounts_active", "subscribers"):
+        if normalized.get(key) is None:
+            normalized[key] = 0
+    return normalized
 
 
 def validate_choice(value: str, allowed: Iterable[str], field: str) -> str:

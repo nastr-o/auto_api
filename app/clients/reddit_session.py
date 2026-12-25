@@ -15,16 +15,19 @@ from app.errors import (
     PermissionDeniedError,
     RateLimitError,
     RedditAPIError,
+    RedditRouteBlockedError,
     ServiceUnavailableError,
     UpstreamError,
 )
 from app.http_client import OLD_REDDIT, RateLimitedSession, parse_retry_after
 from app.normalizers import (
     extract_json_errors,
+    is_reddit_route_block,
     validate_api_path,
     validate_choice,
     validate_fullname,
     validate_subreddit,
+    validate_user_agent,
     validate_username,
 )
 
@@ -51,7 +54,8 @@ class RedditSession(RedditAuthenticatedReadMixin):
         self.otp = otp
         self.totp_secret = totp_secret
         self._used_one_time_otp = False
-        self.user_agent = user_agent or "web:auto-api:v2.0 (by /u/auto-api)"
+        raw_ua = user_agent or "web:auto-api:v2.0 (by /u/auto-api)"
+        self.user_agent = validate_user_agent(raw_ua)
         self.http = RateLimitedSession(
             min_delay=min_delay,
             browser_mode=True,
@@ -268,6 +272,121 @@ class RedditSession(RedditAuthenticatedReadMixin):
                 )
                 self.modhash = match.group(1) if match else None
 
+    # ---------- Infinity-For-Reddit read parity over the cookie session ----------
+
+    def get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        if not path.startswith("/"):
+            path = "/" + path.lstrip("/")
+        return self._get_json_endpoint(path, params)
+
+    def subreddits_mine(self, kind: str = "subscriber", limit: int = 100, after: str | None = None) -> Any:
+        valid_kind = validate_choice(kind, ("subscriber", "moderator", "contributor"), "kind")
+        params: dict[str, Any] = {"raw_json": 1, "limit": limit}
+        if after:
+            params["after"] = validate_fullname(after)
+        if valid_kind == "moderator":
+            params.update({"sr_detail": 1, "show": "all"})
+        return self._get_json_endpoint(f"/subreddits/mine/{valid_kind}", params)
+
+    def user_about(self, username: str) -> dict[str, Any]:
+        user = validate_username(username)
+        body = self._get_json_endpoint(f"/user/{user}/about.json", {"raw_json": 1})
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, dict):
+            raise UpstreamError("Reddit returned unexpected user metadata")
+        return data
+
+    def user_comments(
+        self,
+        username: str,
+        limit: int = 100,
+        after: str | None = None,
+        sort: str = "new",
+        time_filter: str = "all",
+    ) -> Any:
+        user = validate_username(username)
+        params: dict[str, Any] = {
+            "raw_json": 1,
+            "limit": limit,
+            "sort": validate_choice(sort, ("hot", "new", "top", "controversial"), "sort"),
+            "t": time_filter,
+        }
+        if after:
+            params["after"] = validate_fullname(after)
+        return self._get_json_endpoint(f"/user/{user}/comments.json", params)
+
+    def user_saved_comments(self, username: str, limit: int = 100, after: str | None = None) -> Any:
+        user = validate_username(username)
+        params: dict[str, Any] = {"raw_json": 1, "type": "comments", "limit": limit}
+        if after:
+            params["after"] = validate_fullname(after)
+        return self._get_json_endpoint(f"/user/{user}/saved.json", params)
+
+    def subreddits_search(
+        self,
+        query: str,
+        limit: int = 100,
+        after: str | None = None,
+        sort: str = "relevance",
+        include_over_18: bool = True,
+    ) -> Any:
+        params: dict[str, Any] = {
+            "raw_json": 1,
+            "q": query,
+            "limit": limit,
+            "sort": sort,
+            "include_over_18": 1 if include_over_18 else 0,
+        }
+        if after:
+            params["after"] = validate_fullname(after)
+        return self._get_json_endpoint("/subreddits/search.json", params)
+
+    def search_users(
+        self,
+        query: str,
+        limit: int = 100,
+        after: str | None = None,
+        sort: str = "relevance",
+        include_over_18: bool = True,
+    ) -> Any:
+        params: dict[str, Any] = {
+            "raw_json": 1,
+            "q": query,
+            "type": "user",
+            "limit": limit,
+            "sort": sort,
+            "include_over_18": 1 if include_over_18 else 0,
+        }
+        if after:
+            params["after"] = validate_fullname(after)
+        return self._get_json_endpoint("/search.json", params)
+
+    def subreddit_rules(self, subreddit: str) -> Any:
+        sr = validate_subreddit(subreddit)
+        return self._get_json_endpoint(f"/r/{sr}/about/rules.json", {"raw_json": 1})
+
+    def subreddit_flairs(self, subreddit: str, kind: str = "link") -> Any:
+        sr = validate_subreddit(subreddit)
+        valid_kind = validate_choice(kind, ("link", "user", "user_v2"), "kind")
+        endpoint = "link_flair" if valid_kind == "link" else "user_flair_v2"
+        return self._get_json_endpoint(f"/r/{sr}/api/{endpoint}.json", {"raw_json": 1})
+
+    def wiki_page(self, subreddit: str, page: str = "index") -> Any:
+        sr = validate_subreddit(subreddit)
+        safe_page = page.strip("/")
+        if not safe_page:
+            raise NotFoundError("Wiki page not found")
+        return self._get_json_endpoint(f"/r/{sr}/wiki/{safe_page}.json", {"raw_json": 1})
+
+    def post_and_comments(self, post_id: str, sort: str = "best") -> Any:
+        from app.normalizers import validate_post_id
+
+        pid = validate_post_id(post_id)
+        return self._get_json_endpoint(
+            f"/comments/{pid}.json",
+            {"raw_json": 1, "sort": validate_choice(sort, ("confidence", "top", "new", "controversial", "old", "qa", "best"), "sort")},
+        )
+
     def me(self) -> dict[str, Any]:
         oauth_headers = self._oauth_headers()
         oauth_err: str | None = None
@@ -315,6 +434,11 @@ class RedditSession(RedditAuthenticatedReadMixin):
         if resp.status_code == 401:
             raise AuthenticationError("Reddit session unauthorized", upstream_status=401)
         if resp.status_code == 403:
+            if is_reddit_route_block(resp.status_code, resp.headers, resp.text):
+                raise RedditRouteBlockedError(
+                    "Reddit blocked this request with an HTML 403 response "
+                    "(route blocked, disallowed User-Agent, or blocked IP/proxy)"
+                )
             raise PermissionDeniedError(f"Reddit forbidden: {snippet}", upstream_status=403)
         if resp.status_code == 404:
             raise NotFoundError(f"Reddit resource not found: {snippet}", upstream_status=404)
@@ -346,11 +470,21 @@ class RedditSession(RedditAuthenticatedReadMixin):
                 params=merged,
                 headers=oauth_headers,
             )
-            self._raise_for_http_status(resp)
-            try:
-                return resp.json()
-            except ValueError as exc:
-                raise UpstreamError(f"Reddit returned non-JSON for {path}") from exc
+            if resp.status_code in (401, 403) and self.http.has_cookie("reddit_session"):
+                if not (
+                    resp.status_code == 403
+                    and is_reddit_route_block(resp.status_code, resp.headers, resp.text)
+                ):
+                    pass
+                else:
+                    # Preserve route blocks so info/morechildren focused fallbacks trigger immediately
+                    self._raise_for_http_status(resp)
+            else:
+                self._raise_for_http_status(resp)
+                try:
+                    return resp.json()
+                except ValueError as exc:
+                    raise UpstreamError(f"Reddit returned non-JSON for {path}") from exc
 
         resp = self.http.get(f"{OLD_REDDIT}{path}", params=merged)
         self._raise_for_http_status(resp)
@@ -370,14 +504,18 @@ class RedditSession(RedditAuthenticatedReadMixin):
                 data=payload,
                 headers=oauth_headers,
             )
-            self._raise_for_http_status(resp)
-            try:
-                errors = extract_json_errors(resp.json())
-            except ValueError:
-                errors = []
-            if errors:
-                raise UpstreamError(f"Reddit rejected request: {errors}", upstream_status=resp.status_code)
-            return resp
+            if resp.status_code in (401, 403) and self.http.has_cookie("reddit_session"):
+                if not self.modhash:
+                    self.refresh_modhash()
+            else:
+                self._raise_for_http_status(resp)
+                try:
+                    errors = extract_json_errors(resp.json())
+                except ValueError:
+                    errors = []
+                if errors:
+                    raise UpstreamError(f"Reddit rejected request: {errors}", upstream_status=resp.status_code)
+                return resp
 
         used_modhash = self.modhash
         headers: dict[str, str] = {}
@@ -423,6 +561,13 @@ class RedditSession(RedditAuthenticatedReadMixin):
     def unsave(self, fullname: str) -> None:
         fn = validate_fullname(fullname)
         self.set_view("/api/unsave", {"id": fn})
+
+    def hide(self, fullname: str, hidden: bool = True) -> None:
+        fn = validate_fullname(fullname)
+        self.set_view("/api/hide" if hidden else "/api/unhide", {"id": fn})
+
+    def unhide(self, fullname: str) -> None:
+        self.hide(fullname, False)
 
     def comment(self, parent_fullname: str, text: str) -> dict[str, Any]:
         parent = validate_fullname(parent_fullname)
