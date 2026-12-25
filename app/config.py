@@ -36,8 +36,9 @@ class Settings:
     password: str = ""
     refresh_token: str = ""
     redirect_uri: str = "http://localhost:8080/oauth/callback"
-    user_agent: str = "script:reddit-api:v2.0 (by /u/anonymous)"
+    user_agent: str = "web:auto-api:v2.0 (by /u/auto-api)"
     reddit_cookies_json: str = ""
+    outbound_proxy: str = ""
 
     @property
     def oauth_has_app_auth(self) -> bool:
@@ -83,7 +84,8 @@ def load_settings(env_file: str | None = None) -> Settings:
         redirect_uri=os.getenv("REDDIT_REDIRECT_URI") or default_redirect,
         user_agent=os.getenv(
             "REDDIT_USER_AGENT",
-            "script:reddit-api:v2.0 (by /u/anonymous)",
+            "web:auto-api:v2.0 (by /u/auto-api)",
         ),
         reddit_cookies_json=os.getenv("REDDIT_COOKIES_JSON", ""),
+        outbound_proxy=os.getenv("OUTBOUND_PROXY", ""),
     )

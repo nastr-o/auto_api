@@ -70,6 +70,7 @@ class OAuthClient(RedditAuthenticatedReadMixin):
             max_retries=3,
             browser_mode=False,
             user_agent=settings.user_agent,
+            proxy_url=settings.outbound_proxy or None,
         )
 
     def build_authorize_url(

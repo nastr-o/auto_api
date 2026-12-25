@@ -130,11 +130,15 @@ def _get_default_cookie_session(request: Request) -> RedditSession | None:
             sess = RedditSession.from_cookie(
                 cookies=parsed,
                 min_delay=settings.min_delay,
+                user_agent=settings.user_agent,
+                proxy_url=settings.outbound_proxy or None,
             )
         elif isinstance(parsed, str):
             sess = RedditSession.from_cookie(
                 reddit_session_cookie=parsed,
                 min_delay=settings.min_delay,
+                user_agent=settings.user_agent,
+                proxy_url=settings.outbound_proxy or None,
             )
         else:
             raise AuthenticationError("REDDIT_COOKIES_JSON must be a JSON cookie array or string")
@@ -255,6 +259,8 @@ def mint_login_token(
         min_delay=settings.min_delay,
         otp=otp,
         totp_secret=totp_secret,
+        user_agent=settings.user_agent,
+        proxy_url=settings.outbound_proxy or None,
     )
     session.login()
     token = store.mint(session, password=password, totp_secret=totp_secret)
@@ -274,6 +280,8 @@ def mint_cookie_token(
         cookies=cookies,
         cookie_header=cookie_header,
         min_delay=settings.min_delay,
+        user_agent=settings.user_agent,
+        proxy_url=settings.outbound_proxy or None,
     )
     token = store.mint(session, password="")
     return _build_token_response(token, settings, session.username)

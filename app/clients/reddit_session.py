@@ -44,21 +44,24 @@ class RedditSession(RedditAuthenticatedReadMixin):
         otp: str | None = None,
         totp_secret: str | None = None,
         user_agent: str | None = None,
+        proxy_url: str | None = None,
     ):
         self.username = username
         self.password = password
         self.otp = otp
         self.totp_secret = totp_secret
         self._used_one_time_otp = False
-        self.user_agent = user_agent or (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+        self.user_agent = user_agent or "web:auto-api:v2.0 (by /u/auto-api)"
+        self.http = RateLimitedSession(
+            min_delay=min_delay,
+            browser_mode=True,
+            proxy_url=proxy_url,
         )
-        self.http = RateLimitedSession(min_delay=min_delay, browser_mode=True)
         self.oauth_http = RateLimitedSession(
             min_delay=min_delay,
             browser_mode=False,
             user_agent=self.user_agent,
+            proxy_url=proxy_url,
         )
         self.modhash: str | None = None
         self._auth_lock = threading.RLock()
@@ -74,11 +77,6 @@ class RedditSession(RedditAuthenticatedReadMixin):
             "Authorization": f"Bearer {token_v2}",
             "User-Agent": self.user_agent,
             "Accept": "application/json",
-            "Origin": "https://www.reddit.com",
-            "Referer": "https://www.reddit.com/",
-            "Sec-Fetch-Dest": "empty",
-            "Sec-Fetch-Mode": "cors",
-            "Sec-Fetch-Site": "same-site",
         }
 
     @classmethod
@@ -89,6 +87,7 @@ class RedditSession(RedditAuthenticatedReadMixin):
         cookie_header: str | None = None,
         min_delay: float = 1.0,
         user_agent: str | None = None,
+        proxy_url: str | None = None,
     ) -> "RedditSession":
         """Create and verify a session from a `reddit_session` value, cookie array, or Cookie header."""
         jar_items: list[dict[str, Any]] = []
@@ -141,7 +140,13 @@ class RedditSession(RedditAuthenticatedReadMixin):
         if not has_auth_cookie:
             raise AuthenticationError("Provide a valid reddit_session or token_v2 cookie")
 
-        session = cls(username="", password="", min_delay=min_delay, user_agent=user_agent)
+        session = cls(
+            username="",
+            password="",
+            min_delay=min_delay,
+            user_agent=user_agent,
+            proxy_url=proxy_url,
+        )
         session.http.import_cookies(jar_items)
         profile = session.me()
         name = profile.get("name")

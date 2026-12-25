@@ -43,6 +43,7 @@ class RateLimitedSession:
         max_retries: int = 3,
         browser_mode: bool = False,
         user_agent: str | None = None,
+        proxy_url: str | None = None,
     ):
         self.min_delay = max(0.0, min_delay)
         self.timeout = timeout
@@ -52,6 +53,8 @@ class RateLimitedSession:
         self._session_lock = threading.RLock()
         self._next_allowed_ts = 0.0
         self.session = requests.Session()
+        if proxy_url:
+            self.session.proxies.update({"http": proxy_url, "https": proxy_url})
         self.reset_headers(user_agent=user_agent)
 
     def reset_headers(self, user_agent: str | None = None) -> None:

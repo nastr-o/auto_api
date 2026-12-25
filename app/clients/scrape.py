@@ -45,6 +45,7 @@ class ScrapeClient(RedditReadMixin):
             max_retries=3,
             browser_mode=False,
             user_agent=settings.user_agent,
+            proxy_url=settings.outbound_proxy or None,
         )
 
     def _get_json_endpoint(self, path: str, params: dict[str, Any] | None = None) -> Any:
