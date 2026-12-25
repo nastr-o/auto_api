@@ -221,6 +221,9 @@ def smart_read(request: Request, kind: str, **kwargs: Any) -> dict[str, Any]:
         except (ValidationError, NotFoundError):
             raise
         except _FALLBACK_ERRORS as exc:
+            if not scrape.enabled:
+                # The anonymous installed_client grant is the only path; surface its real error.
+                raise
             last_err = ("OAuth", exc)
 
     if settings.reddit_cookies_json:
@@ -234,16 +237,19 @@ def smart_read(request: Request, kind: str, **kwargs: Any) -> dict[str, Any]:
             last_err = ("Cookie session", exc)
 
     if scrape.enabled:
-        try:
-            return getattr(scrape, kind)(**kwargs)
-        except (ValidationError, NotFoundError):
-            raise
-        except AttributeError as exc:
-            # Infinity-only reads (wiki, flair, user about, ...) have no scrape equivalent.
+        method = getattr(scrape, kind, None)
+        if method is None:
+            if last_err is not None:
+                # No scrape equivalent: report the real upstream error, not "missing method".
+                raise last_err[1]
             raise ServiceUnavailableError(
                 "This endpoint needs a Reddit OAuth or session backend; "
                 "the anonymous scrape fallback cannot serve it"
-            ) from exc
+            )
+        try:
+            return method(**kwargs)
+        except (ValidationError, NotFoundError):
+            raise
         except RedditAPIError as exc:
             if last_err is None:
                 raise

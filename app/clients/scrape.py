@@ -21,6 +21,7 @@ from app.normalizers import (
     is_reddit_route_block,
     is_reddit_security_block_html,
     normalize_listing,
+    validate_username,
 )
 
 
@@ -88,6 +89,25 @@ class ScrapeClient(RedditReadMixin):
             return resp.json()
         except ValueError as exc:
             raise UpstreamError(f"old.reddit returned non-JSON for {path}") from exc
+
+    def frontpage(
+        self,
+        sort: str = "hot",
+        limit: int = 25,
+        after: str | None = None,
+    ) -> dict[str, Any]:
+        """Anonymous frontpage: /r/popular, what a signed-out Reddit app shows."""
+        return self.list_posts(
+            "popular", sort=sort, limit=limit, time_filter="day", after=after
+        )
+
+    def user_about(self, username: str) -> dict[str, Any]:
+        user = validate_username(username)
+        body = self._get_json_endpoint(f"/user/{user}/about.json")
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, dict):
+            raise UpstreamError("old.reddit returned unexpected user metadata")
+        return data
 
     def list_posts(
         self,

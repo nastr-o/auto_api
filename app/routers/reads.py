@@ -24,12 +24,13 @@ router = APIRouter(tags=["reads"])
 
 @router.get("/frontpage")
 def frontpage(
+    request: Request,
     sort: SortType = "hot",
     limit: int = Query(25, ge=1, le=100),
     after: Optional[str] = None,
-    client: RedditSession | OAuthClient = Depends(get_authenticated_client),
 ) -> dict[str, Any]:
-    return client.frontpage(sort=sort, limit=limit, after=after)
+    # Anonymous frontpage = /r/popular, like a signed-out Infinity or RedReader.
+    return smart_read(request, "frontpage", sort=sort, limit=limit, after=after)
 
 
 @router.get("/r/{subreddit}/posts")
@@ -167,11 +168,11 @@ def read_by_id(
 
 @router.get("/user/{username}/about")
 def read_user_about(
+    request: Request,
     username: str,
-    client: RedditSession | OAuthClient = Depends(get_authenticated_client),
 ) -> dict[str, Any]:
     """Infinity ``/user/{name}/about.json`` (profile header)."""
-    return client.user_about(username)
+    return smart_read(request, "user_about", username=username)
 
 
 @router.get("/user/{username}/posts")
