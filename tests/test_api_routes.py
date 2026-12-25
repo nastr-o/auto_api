@@ -1,4 +1,5 @@
 """End-to-end FastAPI route tests covering auth, session broker, OAuth2, scrape fallback, and writes."""
+import json
 import os
 import tempfile
 import unittest
@@ -241,6 +242,41 @@ class ApiRoutesTests(unittest.TestCase):
                     headers={"X-API-Key": "render-api-key"},
                 )
             self.assertEqual(authed.status_code, 200)
+
+    def test_default_cookie_env_supports_api_key_reads_and_writes(self):
+        cookies_json = json.dumps([
+            {"name": "reddit_session", "value": "cookie_env_val", "domain": ".reddit.com"},
+            {"name": "token_v2", "value": "tv2_env", "domain": ".reddit.com"},
+        ])
+        app = create_app(
+            self._settings(
+                api_key="render-api-key",
+                protect_public_routes=True,
+                reddit_cookies_json=cookies_json,
+            )
+        )
+        me_resp = _resp(200, {"data": {"name": "env_user", "modhash": "uh_env123456"}})
+        vote_resp = _resp(200, {"json": {"errors": []}})
+        listing_resp = _resp(200, {"data": {"after": None, "before": None, "children": []}})
+
+        with TestClient(app) as client:
+            # Missing API key rejected
+            self.assertEqual(
+                client.post("/vote", json={"fullname": "t3_p1", "direction": 1}).status_code,
+                401,
+            )
+            with patch("app.http_client.RateLimitedSession.get", side_effect=[me_resp, listing_resp]), patch(
+                "app.http_client.RateLimitedSession.post", return_value=vote_resp
+            ):
+                read_res = client.get("/r/python/posts", headers={"X-API-Key": "render-api-key"})
+                vote_res = client.post(
+                    "/vote",
+                    json={"fullname": "t3_p1", "direction": 1},
+                    headers={"X-API-Key": "render-api-key"},
+                )
+            self.assertEqual(read_res.status_code, 200)
+            self.assertEqual(read_res.json()["source"], "session")
+            self.assertEqual(vote_res.status_code, 200)
 
 
 if __name__ == "__main__":

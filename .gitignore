@@ -2,8 +2,13 @@
 __pycache__/
 *.pyc
 .env
+.env.*
+!.env.example
+*.key
+*.pem
 data/
 sessions.json
 sessions.key
+cookies*.json
 reddit-api-bundle/
 reddit-api-bundle.zip

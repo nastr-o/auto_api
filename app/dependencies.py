@@ -1,5 +1,7 @@
 """FastAPI dependency helpers for authentication, API keys, and backend dispatch."""
+import json
 import secrets
+import threading
 from typing import Any, Iterator
 
 from fastapi import Request
@@ -104,8 +106,38 @@ def require_session(request: Request) -> Iterator[RedditSession]:
         store.persist(token)
 
 
+def _get_default_cookie_session(request: Request) -> RedditSession | None:
+    """Lazily construct and cache a RedditSession from REDDIT_COOKIES_JSON env var."""
+    settings, _, _, _ = get_app_state(request)
+    raw = settings.reddit_cookies_json.strip()
+    if not raw:
+        return None
+
+    lock = getattr(request.app.state, "default_cookie_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        request.app.state.default_cookie_lock = lock
+
+    with lock:
+        cached = getattr(request.app.state, "default_cookie_session", None)
+        if cached is not None:
+            return cached
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise AuthenticationError("Invalid REDDIT_COOKIES_JSON format") from exc
+        if isinstance(parsed, list):
+            sess = RedditSession.from_cookie(cookies=parsed, min_delay=settings.min_delay)
+        elif isinstance(parsed, str):
+            sess = RedditSession.from_cookie(reddit_session_cookie=parsed, min_delay=settings.min_delay)
+        else:
+            raise AuthenticationError("REDDIT_COOKIES_JSON must be a JSON cookie array or string")
+        request.app.state.default_cookie_session = sess
+        return sess
+
+
 def get_write_client(request: Request) -> Iterator[RedditSession | OAuthClient]:
-    """Resolve either the caller's RedditSession or the server's logged-in OAuth client."""
+    """Resolve either the caller's RedditSession or the server's logged-in OAuth/cookie client."""
     settings, store, oauth, _ = get_app_state(request)
     token = extract_bearer(request)
     if token and not _is_admin_bearer(token, settings):
@@ -122,6 +154,14 @@ def get_write_client(request: Request) -> Iterator[RedditSession | OAuthClient]:
         yield oauth
         return
 
+    if settings.reddit_cookies_json:
+        if settings.api_key and not has_valid_api_key(request, settings):
+            raise AuthenticationError("Missing or invalid API key")
+        default_sess = _get_default_cookie_session(request)
+        if default_sess is not None:
+            yield default_sess
+            return
+
     raise AuthenticationError(
         "Provide a bearer token from /auth/login or /auth/cookie, "
         "or configure server OAuth user credentials"
@@ -132,7 +172,7 @@ get_authenticated_client = get_write_client
 
 
 def smart_read(request: Request, kind: str, **kwargs: Any) -> dict[str, Any]:
-    """Dispatch reads: bearer session -> server OAuth -> anonymous scrape fallback."""
+    """Dispatch reads: bearer session -> server OAuth -> server cookie session -> scrape fallback."""
     settings, store, oauth, scrape = get_app_state(request)
     token = extract_bearer(request)
     if token and not _is_admin_bearer(token, settings):
@@ -150,6 +190,16 @@ def smart_read(request: Request, kind: str, **kwargs: Any) -> dict[str, Any]:
     if oauth.enabled:
         try:
             return getattr(oauth, kind)(**kwargs)
+        except (ValidationError, NotFoundError):
+            raise
+        except _FALLBACK_ERRORS as exc:
+            last_err = exc
+
+    if settings.reddit_cookies_json:
+        try:
+            default_sess = _get_default_cookie_session(request)
+            if default_sess is not None:
+                return getattr(default_sess, kind)(**kwargs)
         except (ValidationError, NotFoundError):
             raise
         except _FALLBACK_ERRORS as exc:
