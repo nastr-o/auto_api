@@ -12,3 +12,6 @@ sessions.key
 cookies*.json
 reddit-api-bundle/
 reddit-api-bundle.zip
+
+# local project memory / handoff notes (may reference where secrets live)
+memory.md

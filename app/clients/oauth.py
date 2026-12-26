@@ -274,7 +274,7 @@ class OAuthClient(RedditAuthenticatedReadMixin):
         """Writes use a logged-in grant, exactly like an Infinity account session."""
         self.can_write = self._refresh_token_writable()
 
-    def sign_in(self, refresh_token: str) -> dict[str, Any]:
+    def sign_in(self, refresh_token: str, persist: bool = False) -> dict[str, Any]:
         """Attach a Reddit account to this gateway, exactly like signing into a patched Infinity.
 
         Accepts either a refresh token, or a "code=..." / "access=..." handoff from the mobile
@@ -302,6 +302,9 @@ class OAuthClient(RedditAuthenticatedReadMixin):
         with self._token_lock:
             if supplied_code:
                 result = self.exchange_code(supplied_code)
+                # The code exchange always ends with a refresh token; persist it too.
+                if persist and self.refresh_token:
+                    self._on_account_changed(self.refresh_token, "")
             else:
                 previous = (self.refresh_token, self._token, self._expires_at, self._code_access_token)
                 self.refresh_token = value
@@ -322,13 +325,22 @@ class OAuthClient(RedditAuthenticatedReadMixin):
                     self._cached_username = None
                     self._refresh_can_write()
                     raise
+                if persist:
+                    self._on_account_changed(self.refresh_token, "")
                 result = {"ok": True, "scope": None, "refresh_token": self.refresh_token}
             self._refresh_can_write()
         try:
             me = self.me()
         except RedditAPIError:
             me = None
+        if persist and me and me.get("name"):
+            # Record the username alongside the encrypted token.
+            self._on_account_changed(self.refresh_token, str(me.get("name")))
         return {**result, "grant": self.grant_kind, "account": me and me.get("name")}
+
+    def _on_account_changed(self, refresh_token: str, username: str) -> None:
+        """Hook: inactive here; the app-level wrapper persists the token across restarts."""
+        return None
 
     def has_account(self) -> bool:
         """True when a signed-in (refresh-token/code) session exists; anonymous otherwise."""

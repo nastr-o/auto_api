@@ -158,6 +158,34 @@ class SessionStore:
             self._saved_digests[token] = digest
             self._flush()
 
+    # ----- persistent Reddit OAuth account (survives Render restarts) -----
+
+    def save_account(self, refresh_token: str, username: str = "") -> None:
+        """Encrypt and persist the signed-in Reddit account refresh token."""
+        with self._lock:
+            self.data["account"] = {
+                "username": username,
+                "refresh_token": self._enc(refresh_token),
+                "saved_at": time.time(),
+            }
+            self._flush()
+
+    def load_account(self) -> tuple[str, str]:
+        """Return ``(refresh_token, username)`` for a previously saved account, if any."""
+        with self._lock:
+            rec = self.data.get("account")
+            if not isinstance(rec, dict) or not rec.get("refresh_token"):
+                return "", ""
+            try:
+                return self._dec(rec["refresh_token"]), rec.get("username") or ""
+            except Exception:
+                return "", ""
+
+    def forget_account(self) -> None:
+        with self._lock:
+            if self.data.pop("account", None) is not None:
+                self._flush()
+
     def revoke(self, token: str) -> bool:
         with self._lock:
             existed = token in self.data["tokens"] or token in self._live

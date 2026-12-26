@@ -5,10 +5,11 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app.clients.oauth import OAuthClient
+from app.clients.oauth import OAuthClient  # noqa: F401 - re-exported for existing imports
 from app.clients.scrape import ScrapeClient
 from app.config import Settings, load_settings
 from app.errors import RedditAPIError
+from app.persistent_oauth import PersistentOAuthClient
 from app.routers import auth, reads, writes
 from app.session_store import SessionStore
 
@@ -20,7 +21,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         application.state.settings = cfg
-        application.state.store = SessionStore(
+        application.state.store = store = SessionStore(
             path=cfg.store_path,
             key_path=cfg.key_path,
             master_key=cfg.master_key,
@@ -28,7 +29,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             user_agent=cfg.user_agent,
             proxy_url=cfg.outbound_proxy or None,
         )
-        application.state.oauth = OAuthClient(cfg)
+        application.state.oauth = PersistentOAuthClient(cfg, store)
         application.state.scrape = ScrapeClient(cfg)
         yield
 

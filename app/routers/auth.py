@@ -1,7 +1,9 @@
 """Authentication, OAuth2 consent/callback, health, and session management routes."""
+import html
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Form, Query, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app.clients.oauth import DEFAULT_SCOPES, OAuthClient
 from app.clients.reddit_session import RedditSession
@@ -16,7 +18,12 @@ from app.dependencies import (
     require_api_key_if_configured,
     require_public_route_guard,
 )
-from app.errors import AuthenticationError, PermissionDeniedError, RedditAPIError
+from app.errors import (
+    AuthenticationError,
+    PermissionDeniedError,
+    RedditAPIError,
+    ServiceUnavailableError,
+)
 from app.models import (
     CookieLoginRequest,
     LoginRequest,
@@ -135,7 +142,7 @@ def oauth_callback(
     code: Optional[str] = Query(None, min_length=1),
     state: str = Query(..., min_length=1),
     error: Optional[str] = Query(None),
-) -> dict[str, Any]:
+) -> Any:
     redirect_uri = _consume_oauth_state(request, state)
     if redirect_uri is None:
         raise AuthenticationError("Invalid or expired OAuth state")
@@ -144,7 +151,44 @@ def oauth_callback(
     if not code:
         raise RedditAPIError(400, "Missing OAuth authorization code")
     _, _, oauth, _ = get_app_state(request)
-    return oauth.exchange_code(code, redirect_uri=redirect_uri)
+    result = oauth.exchange_code(code, redirect_uri=redirect_uri)
+    if "text/html" in request.headers.get("accept", ""):
+        # Browser flow: show a friendly page instead of raw JSON.
+        account = result.get("username") or "your Reddit account"
+        return HTMLResponse(
+            f"""<!doctype html><meta name="viewport" content="width=device-width">
+<title>Signed in</title>
+<body style="font-family:system-ui;max-width:40rem;margin:4rem auto;padding:0 1rem">
+<h2>Signed in as {html.escape(str(account))}</h2>
+<p>This API now posts, votes and replies as that account. The login is encrypted and
+persists across restarts.</p>
+<p><a href="/health">Check /health</a> (look for <code>"oauth_writes": true</code>).</p>
+</body>"""
+        )
+    return result
+
+
+@router.get("/oauth/login")
+def oauth_login(request: Request) -> RedirectResponse:
+    """One-click browser consent: redirect straight to Reddit's authorize page.
+
+    The redirect URI is the public URL of this service (``RENDER_EXTERNAL_URL/oauth/callback``),
+    so it works from a normal desktop browser and returns here after you click Allow.
+    """
+    _, _, oauth, _ = get_app_state(request)
+    result = oauth.build_authorize_url()
+    _remember_oauth_state(request, result["state"], result["redirect_uri"])
+    return RedirectResponse(result["authorize_url"], status_code=302)
+
+
+@router.post("/oauth/sign-out", dependencies=[Depends(require_api_key_if_configured)])
+def oauth_sign_out(request: Request) -> dict[str, Any]:
+    """Forget the signed-in account (memory and disk); reads fall back to anonymous."""
+    _, _, oauth, _ = get_app_state(request)
+    sign_out = getattr(oauth, "sign_out", None)
+    if sign_out is None:
+        raise ServiceUnavailableError("This backend does not hold an account session")
+    return sign_out()
 
 
 @router.get("/auth/me")
